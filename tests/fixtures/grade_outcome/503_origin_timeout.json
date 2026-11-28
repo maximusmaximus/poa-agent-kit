@@ -1,0 +1,7 @@
+{
+  "status": 503,
+  "body": {
+    "error": "origin_timeout",
+    "retry_after_seconds": 15
+  }
+}

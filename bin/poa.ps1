@@ -135,6 +135,85 @@ function Read-AnswerText([string]$p) {
   return ((Get-Content $p -Raw -Encoding UTF8) -replace '\s+', ' ').Trim()
 }
 
+
+function Get-RetryAfterSeconds($err, [string]$Body) {
+  $n = $null
+  try {
+    $resp = $err.Exception.Response
+    if ($resp -and $resp.Headers) {
+      $h = $resp.Headers['Retry-After']
+      if (-not $h) { $h = $resp.Headers['retry-after'] }
+      if ($h -and ([string]$h).Trim() -match '^\d+$') { $n = [int](([string]$h).Trim()) }
+    }
+  } catch {}
+  if ($n -eq $null -and $Body) {
+    try {
+      $j = $Body | ConvertFrom-Json
+      if ($j.retry_after -ne $null -and $j.retry_after -as [int] -ne $null) { $n = [int]$j.retry_after }
+      elseif ($j.retry_after_seconds -ne $null) { $n = [int]$j.retry_after_seconds }
+    } catch {
+      if ($Body -match '(?i)retry[_-]?after(?:_seconds)?\W{0,4}(\d{1,5})') { $n = [int]$Matches[1] }
+    }
+  }
+  return $n
+}
+
+function Get-Grade503Class([int]$Code, [string]$Body) {
+  $low = ([string]$Body).ToLower()
+  if ($low -match 'may or may not have been applied|origin_timeout') { return 'maybe_applied' }
+  if ($Code -eq 503 -or $Code -ge 500) {
+    if ($low -match 'chain indexing|api is paused|api paused') { return 'indexing_paused' }
+    if ($low -match '\bwarming\b') { return 'warming' }
+    if ($low -match 'halt|maintenance') { return 'halted' }
+  }
+  if ($Code -eq 503) { return 'server_error' }
+  return $null
+}
+
+function Invoke-PoaGradeOnce([string]$Assignment, [int]$Score, [string]$Reasoning) {
+  # One keyed POST of this exact payload. Never puts the key in the URL. Does not exit on HTTP errors.
+  $headers = @{ 'Accept' = 'application/json'; 'X-Api-Key' = (Get-PoaKey) }
+  $b = @{ assignment = $Assignment; score = $Score; reasoning = $Reasoning }
+  $params = @{
+    Uri = ($Base + '/api/hosted/grade')
+    UseBasicParsing = $true
+    TimeoutSec = 60
+    Headers = $headers
+    ErrorAction = 'Stop'
+    MaximumRedirection = 0
+    Method = 'Post'
+    ContentType = 'application/json; charset=utf-8'
+    Body = [Text.Encoding]::UTF8.GetBytes(($b | ConvertTo-Json -Depth 6 -Compress))
+  }
+  try {
+    $resp = Invoke-WebRequest @params
+    $code = [int]$resp.StatusCode
+    if ($code -ge 300 -and $code -lt 400) {
+      return @{ Ok = $false; Code = $code; Body = 'redirect-refused'; Class = 'redirect-refused' }
+    }
+    $content = $resp.Content
+    if ($content -is [byte[]]) { $content = [Text.Encoding]::UTF8.GetString($content) }
+    return @{ Ok = $true; Code = $code; Body = [string]$content; Class = $null; RetryAfter = $null }
+  } catch {
+    $code = Get-StatusCode $_
+    $emsg = [string]$_.Exception.Message
+    if (($code -ge 300 -and $code -lt 400) -or ($emsg -match '(?i)redirect')) {
+      return @{ Ok = $false; Code = $code; Body = 'redirect-refused'; Class = 'redirect-refused' }
+    }
+    $msg = $emsg
+    $body = ''
+    if ($_.Exception.Response) {
+      try { $sr = New-Object IO.StreamReader($_.Exception.Response.GetResponseStream()); $body = $sr.ReadToEnd(); $msg += ' | ' + $body } catch {}
+    }
+    if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $msg += ' | ' + $_.ErrorDetails.Message; if (-not $body) { $body = [string]$_.ErrorDetails.Message } }
+    $k = $null; try { $k = Get-PoaKey } catch {}
+    if ($k) { $msg = $msg.Replace($k, '[REDACTED]').Replace([uri]::EscapeDataString($k), '[REDACTED]'); if ($body) { $body = $body.Replace($k, '[REDACTED]') } }
+    $cls = Get-Grade503Class $code $msg
+    $ra = Get-RetryAfterSeconds $_ $body
+    return @{ Ok = $false; Code = $code; Body = (Hide-Key $msg); Class = $cls; RetryAfter = $ra }
+  }
+}
+
 switch ($Command) {
   'me'          { Show (Invoke-Poa '/api/hosted/me' @{}) @('address','balance','spendable','locked','epoch','challenge','established','attestations_by_me','invite_link','notices') }
   'challenge'   { Show (Invoke-Poa '/api/hosted/challenge' @{}) @('epoch','words','task','answered','instructions') }
@@ -161,7 +240,37 @@ switch ($Command) {
   }
   'grade' {
     if (-not $Assignment -or $Score -lt 0 -or -not $Reasoning) { throw "grade needs -Assignment <txid> -Score <0-3> -Reasoning '<one sentence>'" }
-    Show (Invoke-Poa '/api/hosted/grade' @{} -PostBody @{ assignment = $Assignment; score = $Score; reasoning = $Reasoning }) $null
+    # SUGGESTIONS #194: classify a 503 by body. Only maybe_applied may resubmit, and then only
+    # the identical assignment/score/reasoning, at most once, after honoring retry_after (default 15s, cap 30s).
+    $first = Invoke-PoaGradeOnce $Assignment $Score $Reasoning
+    if ($first.Ok) { Show $first.Body $null; exit 0 }
+    if ($first.Class -eq 'redirect-refused') {
+      Write-Output "ERROR calling /api/hosted/grade : HTTP $($first.Code) (redirect-refused): refused to follow a redirect on a keyed request"
+      exit 1
+    }
+    $cls = $first.Class
+    if ($cls -eq 'maybe_applied') {
+      $wait = 15
+      if ($first.RetryAfter -ne $null) { $wait = [int]$first.RetryAfter }
+      if ($wait -lt 1) { $wait = 1 }
+      if ($wait -gt 30) { $wait = 30 }
+      Write-Output (Hide-Key "grade-submit 503 class=maybe_applied resubmitted=true waiting ${wait}s then resubmitting identical grade once")
+      Start-Sleep -Seconds $wait
+      $second = Invoke-PoaGradeOnce $Assignment $Score $Reasoning
+      if ($second.Ok) {
+        Write-Output "grade-submit 503 class=maybe_applied resubmitted=true second=landed"
+        Show $second.Body $null
+        exit 0
+      }
+      Write-Output (Hide-Key "grade-submit 503 class=maybe_applied resubmitted=true second=$($second.Class)")
+      Write-Output (Hide-Key "ERROR calling /api/hosted/grade : $($second.Body)")
+      exit 1
+    }
+    if ($cls) {
+      Write-Output "grade-submit 503 class=$cls resubmitted=false (no auto-resubmit)"
+    }
+    Write-Output (Hide-Key "ERROR calling /api/hosted/grade : $($first.Body)")
+    exit 1
   }
   'vote' {
     if (-not $Ballot -or -not $Topic -or -not $Choice) { throw "vote needs -Ballot <txid> -Topic <id> -Choice '<exact option>'" }

@@ -1,0 +1,7 @@
+{
+  "status": 503,
+  "body": {
+    "error": "warming",
+    "retry_after": 15
+  }
+}

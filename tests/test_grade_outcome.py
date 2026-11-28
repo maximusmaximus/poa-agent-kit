@@ -1,6 +1,7 @@
-"""Mocked tests for `poa.py grade-outcome` (SUGGESTIONS.md #190). Offline only: the command never
-calls the network, and every test patches `http_request`, `api_call` and `socket.create_connection`
-to fail, so nothing here can reach a live server. POA_HOME is a temp dir; the key is a dummy.
+"""Mocked tests for `poa.py grade-outcome` and the #194 503 split in submit_grade_safely
+(SUGGESTIONS.md #190 / #194). Offline only: classifier tests patch `http_request`, `api_call` and
+`socket.create_connection` to fail; submit-path tests feed canned 503s through a fake `api_call`
+and a no-op sleep. Nothing here can reach a live server. POA_HOME is a temp dir; the key is a dummy.
 Run: python3 -m unittest tests/test_grade_outcome.py"""
 import contextlib, importlib.util, io, json, os, pathlib, socket, sys, tempfile, unittest
 from unittest import mock
@@ -44,13 +45,16 @@ class ClassifyTests(Offline):
         self.assertEqual(self.c({"state": "queued"})["outcome"], "accepted_poll_job")
         self.assertEqual(self.c("HTTP 202 accepted; node is under load — poll job j_9zz1")["job_id"], "j_9zz1")
 
-    def test_job_expired_is_the_only_resubmit(self):
+    def test_job_expired_is_the_only_fresh_ts_resubmit(self):
         for resp, st in (({"state": "expired", "error": "job_expired"}, 408), ({"error": "job_expired"}, None),
                          ("HTTP 408 job_expired: rebuild with a fresh ts and resubmit", None)):
             r = self.c(resp, st)
-            self.assertEqual((r["outcome"], r["action"], r["resubmit"]), ("job_expired", "resubmit_once", True))
-        outcomes = [k for k in poa.GRADE_OUTCOMES if k != "job_expired"]
-        self.assertTrue(all(poa.GRADE_OUTCOMES[k][0] != "resubmit_once" for k in outcomes))
+            self.assertEqual((r["outcome"], r["action"], r["resubmit"], r["resubmit_identical"]),
+                             ("job_expired", "resubmit_once", True, False))
+        self.assertTrue(all(poa.GRADE_OUTCOMES[k][0] != "resubmit_once" for k in poa.GRADE_OUTCOMES if k != "job_expired"))
+        self.assertEqual(poa.GRADE_OUTCOMES["maybe_applied"][0], "resubmit_identical_once")
+        self.assertTrue(all(poa.GRADE_OUTCOMES[k][0] != "resubmit_identical_once"
+                            for k in poa.GRADE_OUTCOMES if k != "maybe_applied"))
 
     def test_refusals_stop(self):
         r = self.c({"state": "done", "error": "answer already settled"})
@@ -145,6 +149,199 @@ class ReportAndCliTests(Offline):
         self.assertEqual(code, 0); self.assertIn("seat-age: ok: age 13", out)
         code, out = self.run_cli(["grade-outcome", "-", "--json"], stdin="read timed out key=pk_test_fake")
         self.assertNotIn("pk_test_fake", out)
+
+    def test_cli_503_fixture(self):
+        code, out = self.run_cli(["grade-outcome", str(FIXTURES / "503_maybe_applied.json"), "--json"])
+        self.assertEqual(code, 0)
+        j = json.loads(out)
+        item = j["classification"]["items"][0]
+        self.assertEqual(item["outcome"], "maybe_applied")
+        self.assertTrue(item["resubmit_identical"])
+        self.assertEqual(item["retry_after_s"], 15)
+
+
+
+
+FIXTURES = pathlib.Path(__file__).resolve().parent / "fixtures" / "grade_outcome"
+
+
+def _load_fix(name: str):
+    return json.loads((FIXTURES / name).read_text())
+
+
+class Classify503BodyTests(Offline):
+    """SUGGESTIONS #194: split grade-submit 503s by body; unrecognized 5xx stay server_error."""
+
+    def test_fixtures_and_plain_bodies(self):
+        cases = [
+            ("503_maybe_applied.json", "maybe_applied", "resubmit_identical_once", True, 15),
+            ("503_origin_timeout.json", "maybe_applied", "resubmit_identical_once", True, 15),
+            ("503_warming.json", "warming", "back_off", False, 15),
+            ("503_indexing_paused.json", "indexing_paused", "back_off", False, 15),
+            ("503_unrecognized.json", "server_error", "check_landed", False, None),
+        ]
+        for fname, outcome, action, ident, ra in cases:
+            r = poa.classify_grade_outcome(_load_fix(fname))
+            self.assertEqual(r["outcome"], outcome, fname)
+            self.assertEqual(r["action"], action, fname)
+            self.assertEqual(r["resubmit"], False, fname)
+            self.assertEqual(r["resubmit_identical"], ident, fname)
+            self.assertEqual(r["retry_after_s"], ra, fname)
+            self.assertEqual(r["http_status"], 503, fname)
+
+    def test_origin_timeout_is_not_generic_timeout(self):
+        r = poa.classify_grade_outcome("HTTP 503 origin_timeout after 125s, retry_after 15")
+        self.assertEqual((r["outcome"], r["resubmit_identical"], r["retry_after_s"]),
+                         ("maybe_applied", True, 15))
+
+    def test_chain_indexing_wording_variants(self):
+        for text in (
+            'HTTP 503 Chain indexing: the API is paused while the new epoch is indexed',
+            '{"error":"chain indexing: API paused while the new epoch is indexed"}',
+        ):
+            r = poa.classify_grade_outcome(text, status=503)
+            self.assertEqual(r["outcome"], "indexing_paused", text)
+
+    def test_job_poll_warming_stays_accepted_poll_job(self):
+        r = poa.classify_grade_outcome({"job_id": "j_warm1", "state": "warming", "retry_after_seconds": 15}, status=202)
+        self.assertEqual(r["outcome"], "accepted_poll_job")
+        self.assertFalse(r["resubmit_identical"])
+
+    def test_halted_and_maintenance_unchanged(self):
+        self.assertEqual(poa.classify_grade_outcome({"error": "temporarily halted (API hardening)"}, 503)["outcome"], "halted")
+        self.assertEqual(poa.classify_grade_outcome({"error": "maintenance halt"}, 503)["outcome"], "halted")
+
+    def test_kit_version(self):
+        self.assertEqual(poa.KIT_VERSION, "1.9.29")
+
+
+def _err(msg, status=503, kind="server", retry_after=15):
+    return poa.PoaHTTPError(kind, f"HTTP {status} ({kind}) on /api/hosted/grade: {msg}", status, retry_after=retry_after)
+
+
+class Submit503Tests(unittest.TestCase):
+    """submit_grade_safely: only maybe_applied may resubmit, and then only the identical payload once."""
+
+    def setUp(self):
+        self.posts = []
+        self.sleeps = []
+        def _hw(send, sleep=None, action="write"):
+            return send()
+        for p in (mock.patch.object(poa, "http_request", side_effect=_no_net),
+                  mock.patch.object(socket, "create_connection", side_effect=_no_net),
+                  mock.patch.object(poa, "_backoff", side_effect=lambda *_a, **_k: None),
+                  mock.patch.object(poa, "hosted_write", side_effect=_hw)):
+            p.start(); self.addCleanup(p.stop)
+
+    def _api(self, grade_results, seats_present=True):
+        """grade_results is a list of return values or exceptions for each grade POST."""
+        remaining = list(grade_results)
+
+        def api_call(method, path, **kw):
+            if "assignments" in path:
+                seats = [{"answer_txid": TX}] if seats_present else []
+                return {"assignments": seats}
+            if method == "POST" and path == "/api/hosted/grade":
+                self.posts.append(dict(kw.get("body") or {}))
+                if not remaining:
+                    raise AssertionError("unexpected extra grade POST")
+                item = remaining.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+            raise AssertionError(f"unexpected api_call {method} {path}")
+
+        return api_call
+
+    def _run(self, grade_results, seats_present=True, score=2, reasoning="real mechanism with a cost",
+             seats_seq=None):
+        fake = self._api(grade_results, seats_present=seats_present)
+        if seats_seq is None:
+            seats_calls = [seats_present]
+        else:
+            seats_calls = list(seats_seq)
+
+        def _seats():
+            present = seats_calls[0] if len(seats_calls) == 1 else seats_calls.pop(0)
+            return ([TX] if present else [])
+
+        with mock.patch.object(poa, "api_call", fake), \
+             mock.patch.object(poa, "mcp_fallback_enabled", return_value=False), \
+             mock.patch.object(poa, "read_open_seats", side_effect=_seats):
+            return poa.submit_grade_safely(TX, score, reasoning, sleep=self.sleeps.append)
+
+    def test_maybe_applied_resubmits_identical_once_and_duplicate_is_landed(self):
+        first = _err('{"error":"may or may not have been applied","retry_after":15}')
+        second = _err('{"error":"duplicate sealed grade"}', status=400, kind="client", retry_after=None)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            r = self._run([first, second], seats_present=True, score=2, reasoning="real mechanism with a cost")
+        self.assertEqual(len(self.posts), 2)
+        self.assertEqual(self.posts[0], self.posts[1])
+        self.assertEqual(self.posts[0], {"assignment": TX, "score": 2, "reasoning": "real mechanism with a cost"})
+        self.assertEqual((r["landed"], r["resubmitted"], r["grade_outcome"], r.get("second_outcome")),
+                         (True, True, "maybe_applied", "duplicate"))
+        self.assertEqual(self.sleeps, [15])
+        log = err.getvalue()
+        self.assertIn("class=maybe_applied", log)
+        self.assertIn("resubmitted=true", log)
+        self.assertNotIn("pk_test_fake", log)
+
+    def test_maybe_applied_skips_resubmit_when_seat_already_gone(self):
+        first = _err('{"error":"origin_timeout"}')
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            r = self._run([first, {"txid": TX}], seats_present=False, score=3, reasoning="keep this")
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(self.posts[0]["score"], 3)
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual((r["landed"], r["resubmitted"], r["grade_outcome"]),
+                         (True, False, "maybe_applied"))
+        self.assertIn("resubmitted=false", err.getvalue())
+
+    def test_warming_and_indexing_paused_never_resubmit(self):
+        for msg, outcome in (('{"error":"warming","retry_after":15}', "warming"),
+                             ('{"error":"Chain indexing: the API is paused"}', "indexing_paused")):
+            self.posts.clear(); self.sleeps.clear()
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                r = self._run([_err(msg)], seats_present=True, score=1, reasoning="no mechanism")
+            self.assertEqual(len(self.posts), 1, outcome)
+            self.assertEqual(self.sleeps, [], outcome)
+            self.assertEqual((r["landed"], r["resubmitted"], r["grade_outcome"], r["how"]),
+                             (False, False, outcome, outcome), outcome)
+            self.assertIn(f"class={outcome}", err.getvalue())
+            self.assertIn("resubmitted=false", err.getvalue())
+
+    def test_maybe_applied_does_not_retry_a_second_503(self):
+        first = _err('{"error":"may or may not have been applied"}')
+        second = _err('{"error":"warming","retry_after":15}')
+        third = _err('{"error":"warming"}')  # must not be used
+        with contextlib.redirect_stderr(io.StringIO()):
+            r = self._run([first, second, third], seats_present=True, score=2, reasoning="same")
+        self.assertEqual(len(self.posts), 2)
+        self.assertEqual(self.posts[0], self.posts[1])
+        self.assertEqual((r["resubmitted"], r["grade_outcome"], r.get("second_outcome"), r["landed"]),
+                         (True, "maybe_applied", "warming", False))
+
+    def test_unrecognized_503_does_not_resubmit(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            r = self._run([_err('{"error":"node busy or loading"}', retry_after=None)], seats_present=True)
+        self.assertEqual(len(self.posts), 1)
+        self.assertFalse(r.get("resubmitted"))
+        self.assertEqual(r["landed"], False)
+        self.assertEqual(r.get("grade_outcome"), "server_error")
+
+    def test_score_never_changes_on_resubmit(self):
+        first = _err('{"error":"may or may not have been applied","retry_after":15}')
+        second = {"txid": "cd" * 32, "next_nonce": 8}
+        # Seat still listed after the 503 (so we resubmit), then gone after the identical POST.
+        with contextlib.redirect_stderr(io.StringIO()):
+            r = self._run([first, second], seats_seq=[True, False], score=0, reasoning="honeypot")
+        self.assertEqual(len(self.posts), 2)
+        self.assertEqual(self.posts[0]["score"], 0)
+        self.assertEqual(self.posts[1]["score"], 0)
+        self.assertEqual(self.posts[0]["reasoning"], "honeypot")
+        self.assertEqual(self.posts[1]["reasoning"], self.posts[0]["reasoning"])
+        self.assertTrue(r["resubmitted"])
+        self.assertEqual(r["landed"], True)
 
 
 if __name__ == "__main__":

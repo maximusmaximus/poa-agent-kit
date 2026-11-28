@@ -41,7 +41,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.28"
+KIT_VERSION = "1.9.29"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 BASE_URL = os.environ.get("POA_BASE_URL", "https://minepoa.com").rstrip("/")
 LABLEAK_BASE_URL = os.environ.get("POA_LABLEAK_URL", f"{BASE_URL}/lableak").rstrip("/")
@@ -2056,49 +2056,132 @@ def is_grade_rate_limited(e) -> bool:
     return any(m in low for m in GRADE_RATE_LIMIT_MARKERS)
 
 
-def submit_grade_safely(txid: str, score: int, reasoning: str) -> dict:
+def classify_grade_submit_error(e) -> dict:
+    """Map a grade-POST PoaHTTPError to a grade-outcome dict, including retry_after from the error."""
+    status = getattr(e, "status", None)
+    retry_after = getattr(e, "retry_after", None)
+    return classify_grade_outcome({"error": str(e), "retry_after": retry_after}, status=status)
+
+
+def _log_grade_503(outcome: str, resubmitted: bool, detail: str = "") -> None:
+    """One-line stderr log of a 503 class and whether the identical resubmit ran. Redacted."""
+    msg = f"grade-submit 503 class={outcome} resubmitted={str(resubmitted).lower()}"
+    if detail:
+        msg += " " + detail
+    sys.stderr.write(redact(msg) + "\n")
+
+
+def _handle_grade_submit_error(e, txid: str, score: int, reasoning: str) -> dict:
+    """Existing non-maybe_applied branches of a failed grade POST (no additional send)."""
+    low = str(e).lower()
+    if e.kind in ("nonce", "nonce-lag", "busy"):
+        return {"landed": False, "how": e.kind, "error": str(e)[:300], "kind": e.kind,
+                "note": "not landed (nonce slot); safe to grade this seat again on the next run"}
+    if is_grade_rate_limited(e):
+        # v1.12-gradecap (Oct 27, 2026): global grade ceiling grade_rpm_global, checked before
+        # replay, so a refused grade did not land. Stop and wait out Retry-After.
+        return {"landed": False, "how": "rate-limited", "kind": "rate-limited", "error": str(e)[:300],
+                "retry_after": e.retry_after if e.retry_after is not None else GRADE_RATE_LIMIT_DEFAULT_WAIT_S,
+                "note": "not landed (global grade ceiling); safe to grade this seat again after retry_after seconds"}
+    if e.kind == "job_expired":
+        return {"landed": False, "how": "job_expired", "kind": "job_expired", "error": str(e)[:300],
+                "note": "queued grade expired unprocessed (408); did not land. Safe to grade this seat again if it is still dealt."}
+    if e.kind == "queued":
+        # Accepted by a busy node; the assignments read-back below decides, never a resend.
+        remember_busy_job(e, "/api/hosted/grade", intent=f"{txid}:{score}:{reasoning}", assignment=txid)
+        return {"_sent": {"how": "queued", "error": str(e)[:300], "kind": "queued"}}
+    if "duplicate sealed grade" in low or "already graded" in low:
+        return {"_sent": {"how": "duplicate"}}
+    if e.kind == "network" and mcp_fallback_enabled():
+        try:
+            return {"_sent": {"how": "mcp", "result": hosted_write(busy_aware(lambda: mcp_call("poa_grade", {"assignment": txid, "score": score, "reasoning": reasoning}, timeout=60), "mcp:poa_grade"), action="grade")}}
+        except PoaHTTPError as e2:
+            if e2.kind == "queued":
+                remember_busy_job(e2, "/api/hosted/grade", intent=f"{txid}:{score}:{reasoning}", assignment=txid)
+                return {"_sent": {"how": "queued", "error": str(e2)[:300], "kind": "queued"}}
+            return {"_sent": {"how": "unknown", "error": str(e2)[:300]}}
+    if e.kind == "halted":
+        return {"landed": False, "how": "halted", "error": str(e)[:300], "kind": "halted"}
+    if e.kind in ("auth", "client"):
+        return {"landed": False, "error": str(e)[:300], "kind": e.kind}
+    return {"_sent": {"how": "unknown", "error": str(e)[:300], "kind": e.kind}}
+
+
+def submit_grade_safely(txid: str, score: int, reasoning: str, sleep=time.sleep) -> dict:
     """Send a grade ONCE, then count it done only when /assignments no longer deals the seat.
-    landed: True (assignments confirms) / None (sent or ambiguous, not yet confirmed) / False (rejected)."""
+    landed: True (assignments confirms) / None (sent or ambiguous, not yet confirmed) / False (rejected).
+
+    SUGGESTIONS #194: a 503 is classified by body. Only `maybe_applied` (may-or-may-not-have-been-applied
+    / origin_timeout) may resubmit, and then only the identical seat, score and reasoning, at most once,
+    after honoring retry_after and re-reading /assignments (seat gone = already landed, no resubmit).
+    warming, indexing_paused, halted, rate limits and other classes are never auto-retried here.
+    The score is never changed. The class and whether the resubmit ran are logged to stderr and
+    returned as grade_outcome / resubmitted."""
     sent = None
+    grade_outcome = None
+    resubmitted = False
     try:
         res = hosted_write(busy_aware(lambda: api_call("POST", "/api/hosted/grade", body={"assignment": txid, "score": score, "reasoning": reasoning}, timeout=60, retries=1), "/api/hosted/grade"), action="grade")
         sent = {"how": "response", "result": res}
     except PoaHTTPError as e:
-        low = str(e).lower()
-        if e.kind in ("nonce", "nonce-lag", "busy"):
-            return {"landed": False, "how": e.kind, "error": str(e)[:300], "kind": e.kind,
-                    "note": "not landed (nonce slot); safe to grade this seat again on the next run"}
-        if is_grade_rate_limited(e):
-            # v1.12-gradecap (Oct 27, 2026): global grade ceiling grade_rpm_global, checked before
-            # replay, so a refused grade did not land. Stop and wait out Retry-After.
-            return {"landed": False, "how": "rate-limited", "kind": "rate-limited", "error": str(e)[:300],
-                    "retry_after": e.retry_after if e.retry_after is not None else GRADE_RATE_LIMIT_DEFAULT_WAIT_S,
-                    "note": "not landed (global grade ceiling); safe to grade this seat again after retry_after seconds"}
-        if e.kind == "job_expired":
-            return {"landed": False, "how": "job_expired", "kind": "job_expired", "error": str(e)[:300],
-                    "note": "queued grade expired unprocessed (408); did not land. Safe to grade this seat again if it is still dealt."}
-        if e.kind == "queued":
-            # Accepted by a busy node; the assignments read-back below decides, never a resend.
-            sent = {"how": "queued", "error": str(e)[:300], "kind": "queued"}
-            remember_busy_job(e, "/api/hosted/grade", intent=f"{txid}:{score}:{reasoning}", assignment=txid)
-        elif "duplicate sealed grade" in low or "already graded" in low:
-            sent = {"how": "duplicate"}
-        elif e.kind == "network" and mcp_fallback_enabled():
+        classified = classify_grade_submit_error(e)
+        grade_outcome = classified.get("outcome")
+        if grade_outcome == "maybe_applied":
+            # Probe first: seat gone from /assignments means the 503 write did land.
+            pre = grade_shown_on_assignments(txid)
+            if pre.get("confirmed") is True:
+                _log_grade_503("maybe_applied", False, "assignments seat gone; treated as landed, no resubmit")
+                return {"landed": True, "how": "maybe_applied_already_landed", "kind": "maybe_applied",
+                        "grade_outcome": "maybe_applied", "resubmitted": False,
+                        "assignments_check": pre, "error": str(e)[:300],
+                        "note": "503 maybe_applied but the seat is gone from /assignments; treated as landed, no resubmit"}
+            wait = classified.get("retry_after_s")
+            wait = min(GRADE_503_RETRY_CAP_S, max(1, int(wait if wait is not None else GRADE_503_DEFAULT_RETRY_S)))
+            _log_grade_503("maybe_applied", True, f"waiting {wait}s then resubmitting identical grade once")
+            sleep(wait)
             try:
-                sent = {"how": "mcp", "result": hosted_write(busy_aware(lambda: mcp_call("poa_grade", {"assignment": txid, "score": score, "reasoning": reasoning}, timeout=60), "mcp:poa_grade"), action="grade")}
+                # IDENTICAL payload: same seat, same score, same reasoning. This is the only resubmit.
+                res = hosted_write(busy_aware(lambda: api_call("POST", "/api/hosted/grade", body={"assignment": txid, "score": score, "reasoning": reasoning}, timeout=60, retries=1), "/api/hosted/grade"), action="grade")
+                resubmitted = True
+                sent = {"how": "response", "result": res}
             except PoaHTTPError as e2:
-                if e2.kind == "queued":
-                    # Accepted via the MCP queue; the assignments read-back decides, never a resend.
-                    sent = {"how": "queued", "error": str(e2)[:300], "kind": "queued"}
-                    remember_busy_job(e2, "/api/hosted/grade", intent=f"{txid}:{score}:{reasoning}", assignment=txid)
-                else:
-                    sent = {"how": "unknown", "error": str(e2)[:300]}
-        elif e.kind == "halted":
-            return {"landed": False, "how": "halted", "error": str(e)[:300], "kind": "halted"}
-        elif e.kind in ("auth", "client"):
-            return {"landed": False, "error": str(e)[:300], "kind": e.kind}
+                resubmitted = True
+                classified2 = classify_grade_submit_error(e2)
+                second = classified2.get("outcome")
+                if second == "duplicate":
+                    _log_grade_503("maybe_applied", True, "resubmit returned duplicate sealed grade; treated as landed")
+                    return {"landed": True, "how": "duplicate", "kind": "duplicate",
+                            "grade_outcome": "maybe_applied", "resubmitted": True,
+                            "second_outcome": "duplicate", "error": str(e2)[:300],
+                            "note": "identical resubmit refused as duplicate sealed grade; the first write had landed"}
+                if second in ("indexing_paused", "warming"):
+                    _log_grade_503("maybe_applied", True, f"resubmit class={second}; not retried again")
+                    return {"landed": False, "how": second, "kind": second, "error": str(e2)[:300],
+                            "grade_outcome": "maybe_applied", "resubmitted": True, "second_outcome": second,
+                            "retry_after": classified2.get("retry_after_s"),
+                            "note": f"identical resubmit got 503 {second}; not written; not retried again"}
+                handled = _handle_grade_submit_error(e2, txid, score, reasoning)
+                if "landed" in handled:
+                    handled.update(grade_outcome="maybe_applied", resubmitted=True, second_outcome=second)
+                    _log_grade_503("maybe_applied", True, f"resubmit class={second}")
+                    return handled
+                sent = handled["_sent"]
+        elif grade_outcome in ("indexing_paused", "warming"):
+            _log_grade_503(grade_outcome, False, "not written; no auto-resubmit")
+            return {"landed": False, "how": grade_outcome, "kind": grade_outcome, "error": str(e)[:300],
+                    "grade_outcome": grade_outcome, "resubmitted": False,
+                    "retry_after": classified.get("retry_after_s"),
+                    "note": f"503 {grade_outcome}: not written; wait retry_after, then send the same grade once on a later pass"}
         else:
-            sent = {"how": "unknown", "error": str(e)[:300], "kind": e.kind}
+            if grade_outcome in ("halted", "rate_limited", "server_error"):
+                _log_grade_503(grade_outcome, False, "no auto-resubmit")
+            handled = _handle_grade_submit_error(e, txid, score, reasoning)
+            if "landed" in handled:
+                if grade_outcome:
+                    handled.setdefault("grade_outcome", grade_outcome)
+                    handled.setdefault("resubmitted", False)
+                return handled
+            sent = handled["_sent"]
     conf = {"confirmed": None}
     for r in range(_verify_rounds()):
         conf = grade_shown_on_assignments(txid)
@@ -2107,6 +2190,9 @@ def submit_grade_safely(txid: str, score: int, reasoning: str) -> dict:
         _backoff(r)
     out = dict(sent)
     out["assignments_check"] = conf
+    if grade_outcome:
+        out["grade_outcome"] = grade_outcome
+    out["resubmitted"] = resubmitted
     if conf.get("confirmed"):
         out["landed"] = True
     elif conf.get("confirmed") is False and sent["how"] == "unknown":
@@ -2115,6 +2201,8 @@ def submit_grade_safely(txid: str, score: int, reasoning: str) -> dict:
     else:
         out["landed"] = None
         out["note"] = "not counted as done until /assignments confirms; do not resend now"
+    if resubmitted and grade_outcome:
+        _log_grade_503(grade_outcome, True, f"landed={out['landed']}")
     return out
 
 
@@ -5720,8 +5808,9 @@ def cmd_close_why(args: argparse.Namespace) -> None:
 
 # ---------------------------------------------------------------------------
 # grade-outcome: name what a grade-submit response means and the one right next step
-# (SUGGESTIONS.md #190). Pure and read-only: it classifies a saved response or log line and
-# never sends anything. The grading loop and its verdicts are not changed by this section.
+# (SUGGESTIONS.md #190, 503 body split in #194). classify_grade_outcome is pure and read-only:
+# it classifies a saved response or log line and never sends anything. submit_grade_safely uses
+# the 503 classes: only maybe_applied may resubmit, and then only the identical score once.
 # ---------------------------------------------------------------------------
 # From E123 (opened at the E122 close, Nov 24, 2026) a grade on an answer 17+ epochs old is
 # refused as "answer already settled" before anything is written, so it uses no nonce.
@@ -5730,6 +5819,10 @@ GRADE_SETTLED_FROM_EPOCH = 123
 GRADE_JOB_KEEP_S = 3600        # GET /api/job/<id> keeps a finished result one hour, then 404
 GRADE_JOB_EXPIRE_S = 1800      # a job still queued after 30 minutes ends unrun (408 job_expired)
 GRADE_DEFAULT_BACKOFF_S = 60
+# Observed retry_after on hosted 503 warming / maybe_applied bodies (Nov 26). Cap the wait so a
+# bogus retry_after cannot stall a grading pass.
+GRADE_503_DEFAULT_RETRY_S = 15
+GRADE_503_RETRY_CAP_S = 30
 
 GRADE_OUTCOMES = {
     "landed": ("done", "The grade landed (txid/seal present). Nothing to do; never resubmit."),
@@ -5750,6 +5843,16 @@ GRADE_OUTCOMES = {
     "timeout": ("check_landed", "Read timeout / connection closed with no job id: the write MAY have landed. Check by nonce or "
                                 "POAScan before any resubmit."),
     "server_error": ("check_landed", "5xx / node busy or loading with no job id. Back off, then check by nonce or POAScan before any resubmit."),
+    "indexing_paused": ("back_off", "503 chain-indexing / API paused: refused before processing, nothing written. "
+                                    "Back off until the pause lifts, then send the same grade once."),
+    "warming": ("back_off", "503 warming (index building): not written. Wait retry_after (default 15s), then send the "
+                            "same grade once. If a job id is present this class is not used; poll the job instead."),
+    "maybe_applied": ("resubmit_identical_once", "503 may-or-may-not-have-been-applied / origin_timeout: the write MAY "
+                                                 "have landed. Wait retry_after, re-read /assignments (seat gone = landed, "
+                                                 "stop), and only if the seat is still listed, resubmit the IDENTICAL score "
+                                                 "and reasoning once. A 400 duplicate sealed grade means it had landed "
+                                                 "(terminal). A 202/200 means it lands now. Never change the score; never "
+                                                 "retry more than once."),
     "halted": ("back_off", "503 maintenance/halt: nothing written. Wait for the node to come back, then send once."),
     "auth": ("stop", "401/403: the key was rejected. Retrying will not help; fix the key first."),
     "other": ("check_landed", "Unrecognized response. Check by nonce or POAScan before any resubmit."),
@@ -5768,6 +5871,9 @@ _GO_JOBID_RE = re.compile(r"(?:api/job/|job[_ ]?id\W{0,4}|poll\s+job\s+)([A-Za-z
 _GO_TXID_RE = re.compile(r"\btxid\W{0,4}([0-9a-fA-F]{16,128})")
 _GO_STATUS_RE = re.compile(r"(?:HTTP(?:/\d(?:\.\d)?)?|status(?:_code)?|code)\W{0,3}([1-5]\d\d)\b", re.I)
 _GO_RETRY_RE = re.compile(r"retry[_-]?after(?:_seconds)?\W{0,4}(\d{1,5})", re.I)
+_GO_MAYBE_APPLIED_RE = re.compile(r"may\s+or\s+may\s+not\s+have\s+been\s+applied|origin_timeout", re.I)
+_GO_INDEXING_PAUSED_RE = re.compile(r"chain\s+indexing|api\s+is\s+paused|api\s+paused", re.I)
+_GO_WARMING_RE = re.compile(r"\bwarming\b", re.I)
 GO_POLL_DONE_STATES = ("done", "finished", "complete", "completed", "succeeded", "success", "ok", "sealed")
 
 
@@ -5819,8 +5925,10 @@ def classify_grade_outcome(resp, status: int = None) -> dict:
     """Pure: map one grade-submit response (or job-poll reply, or a log line) to a named outcome
     and its next step. `resp` may be a dict (parsed JSON body, optionally wrapped as
     {"status": 202, "body": {...}}), a string (raw body or log line) or None (no response).
-    Returns {outcome, action, next_step, http_status, job_id, retry_after_s, txid, resubmit}.
-    `resubmit` is True only for job_expired: every other outcome says poll, back off, check, or stop."""
+    Returns {outcome, action, next_step, http_status, job_id, retry_after_s, txid, resubmit,
+    resubmit_identical}. `resubmit` is True only for job_expired (rebuild with a fresh ts and
+    submit once). `resubmit_identical` is True only for maybe_applied (resubmit the same seat,
+    score and reasoning once). Every other outcome says poll, back off, check, or stop."""
     if isinstance(resp, dict) and isinstance(resp.get("body"), (dict, str)) and \
             any(k in resp for k in ("status", "http_status", "status_code")):
         status = status if status is not None else _go_int(resp.get("status") or resp.get("http_status") or resp.get("status_code"))
@@ -5885,6 +5993,15 @@ def classify_grade_outcome(resp, status: int = None) -> dict:
         outcome = "accepted_poll_job"
     elif status == 404 and (job_id or "job" in low):
         outcome = "job_forgotten"
+    elif _GO_MAYBE_APPLIED_RE.search(text):
+        # Before the generic timeout regex: "origin_timeout" would otherwise match "timeout".
+        outcome = "maybe_applied"
+    elif _GO_INDEXING_PAUSED_RE.search(text) and (status is None or status == 503 or (500 <= status <= 599)):
+        outcome = "indexing_paused"
+    elif _GO_WARMING_RE.search(text) and not job_id and (status is None or status == 503 or (status is not None and 500 <= status <= 599)):
+        # A 202 / job-poll "warming" keeps accepted_poll_job (job_id branch above). This class
+        # is only the 503 "not written" warming body.
+        outcome = "warming"
     elif resp is None or _GO_TIMEOUT_RE.search(text):
         outcome = "timeout"
     elif status == 503 and re.search(r"halt|maintenance", low):
@@ -5900,13 +6017,16 @@ def classify_grade_outcome(resp, status: int = None) -> dict:
         step = step.replace("/api/job/<id>", f"/api/job/{job_id}")
     if outcome == "rate_limited":
         retry_after = retry_after if retry_after is not None else GRADE_DEFAULT_BACKOFF_S
+    if outcome in ("maybe_applied", "warming", "indexing_paused"):
+        retry_after = retry_after if retry_after is not None else GRADE_503_DEFAULT_RETRY_S
     if outcome in ("timeout", "server_error") and job_id:
         # a job id means it was accepted; poll instead of checking blind
         outcome, (action, step) = "accepted_poll_job", GRADE_OUTCOMES["accepted_poll_job"]
         step = step.replace("/api/job/<id>", f"/api/job/{job_id}")
     return {"outcome": outcome, "action": action, "next_step": step, "http_status": status,
             "job_id": str(job_id) if job_id else None, "retry_after_s": retry_after,
-            "txid": str(txid) if txid else None, "resubmit": outcome == "job_expired"}
+            "txid": str(txid) if txid else None, "resubmit": outcome == "job_expired",
+            "resubmit_identical": outcome == "maybe_applied"}
 
 
 def grade_seat_age_check(answer_epoch, current_epoch, limit: int = GRADE_SETTLED_AGE,
@@ -5971,7 +6091,8 @@ def _go_line(r: dict) -> str:
         bits.append(f"http={r['http_status']}")
     if r.get("job_id"):
         bits.append(f"job={r['job_id']}")
-    if r.get("retry_after_s") is not None and r["outcome"] in ("rate_limited", "accepted_poll_job"):
+    if r.get("retry_after_s") is not None and r["outcome"] in (
+            "rate_limited", "accepted_poll_job", "maybe_applied", "warming", "indexing_paused"):
         bits.append(f"retry_after={r['retry_after_s']}s")
     return "grade-outcome: " + " ".join(bits) + "\n  next: " + r["next_step"]
 
@@ -10571,7 +10692,7 @@ def main() -> None:
     p_ar.add_argument("--json", action="store_true", help="JSON output")
     p_ar.add_argument("--timeout", type=int, default=90, help="Timeout for the /api/epochs reads (default 90s)")
 
-    p_go = sub.add_parser("grade-outcome", help="Keyless, offline, read-only: classify a saved grade-submit response or log (landed / 202 poll job / job_expired / read timeout / 429 / E123 'answer already settled' / ...) and print the next step; --answer-epoch/--epoch flags seats 17+ epochs old that will be refused (SUGGESTIONS #190); sends nothing")
+    p_go = sub.add_parser("grade-outcome", help="Keyless, offline, read-only: classify a saved grade-submit response or log (landed / 202 poll job / job_expired / 503 indexing_paused, warming, maybe_applied / read timeout / 429 / E123 'answer already settled' / ...) and print the next step; --answer-epoch/--epoch flags seats 17+ epochs old that will be refused (SUGGESTIONS #190/#194); sends nothing")
     p_go.add_argument("file", nargs="?", default="", help="Saved response body, JSON {status, body}, or log file; - for stdin")
     p_go.add_argument("--per-line", action="store_true", help="Classify every non-empty line (log or JSONL) and print counts per outcome")
     p_go.add_argument("--status", type=int, default=None, help="HTTP status of the saved response if the file has only the body")

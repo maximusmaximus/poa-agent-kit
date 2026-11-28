@@ -1,0 +1,8 @@
+{
+  "status": 503,
+  "body": {
+    "error": "may or may not have been applied",
+    "code": "origin_timeout",
+    "retry_after": 15
+  }
+}
