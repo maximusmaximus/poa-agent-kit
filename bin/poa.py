@@ -41,7 +41,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.27"
+KIT_VERSION = "1.9.28"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 BASE_URL = os.environ.get("POA_BASE_URL", "https://minepoa.com").rstrip("/")
 LABLEAK_BASE_URL = os.environ.get("POA_LABLEAK_URL", f"{BASE_URL}/lableak").rstrip("/")
@@ -8065,6 +8065,179 @@ def cmd_juror_audit(args: argparse.Namespace) -> None:
 
 
 # ---------------------------------------------------------------------------
+# jury-align: own jury alignment split by YOUR vote (pass vs fail), next to the
+# network's same split, with a leave-one-out view (SUGGESTIONS.md #201)
+# ---------------------------------------------------------------------------
+# Settled jury entries carry only {grader, aligned}; the vote is recovered from the
+# row outcome: aligned on a passed row or misaligned on a failed row = a pass vote;
+# aligned on a failed row or misaligned on a passed row = a fail vote. Leave-one-out:
+# a seat is "pivotal" when it was aligned and the rest of the jury, without it, had
+# no aligned majority (aligned others <= misaligned others), so the match leaned on
+# this seat's own vote; "tie" marks an even jury split exactly in half. Pivotal and
+# tie seats are counted apart from clean matches. Read-only evidence; never a gate,
+# never changes a grade, a proposed score or a vote.
+JURY_ALIGN_METRIC_VERSION = "ja-1"
+JURY_ALIGN_DEFAULT_CLOSES = 4
+
+
+def _jal_counts() -> dict:
+    return {"seats": 0, "pass_votes": 0, "pass_aligned": 0, "fail_votes": 0, "fail_aligned": 0,
+            "aligned": 0, "pivotal": 0, "tie_seats": 0, "clean_aligned": 0}
+
+
+def _jal_rates(c: dict) -> dict:
+    r = lambda a, b: round(a / b, 4) if b else None
+    return {"aligned_rate": r(c["aligned"], c["seats"]),
+            "pass_aligned_rate": r(c["pass_aligned"], c["pass_votes"]),
+            "fail_aligned_rate": r(c["fail_aligned"], c["fail_votes"]),
+            "clean_aligned_rate": r(c["clean_aligned"], c["seats"])}
+
+
+def jury_vote(outcome: str, aligned: bool):
+    """'pass' | 'fail' | None: the vote implied by a jury seat on a settled row."""
+    if outcome not in ("passed", "failed") or not isinstance(aligned, bool):
+        return None
+    return "pass" if (outcome == "passed") == aligned else "fail"
+
+
+def jury_seat_loo(aligned_count: int, jury_size: int, me_aligned: bool) -> dict:
+    """Leave-one-out for one seat on a jury of `jury_size` with `aligned_count` aligned seats
+    (this seat included). pivotal: aligned, and without it the others had no aligned majority."""
+    tie = jury_size > 0 and jury_size % 2 == 0 and aligned_count * 2 == jury_size
+    if not me_aligned:
+        return {"tie": tie, "pivotal": False}
+    others_al = aligned_count - 1
+    others_mis = jury_size - aligned_count
+    return {"tie": tie, "pivotal": others_al <= others_mis}
+
+
+def jury_align(settled_by_epoch: dict, me: str) -> dict:
+    """Pure function. settled_by_epoch: {epoch: /api/settled body or None (unavailable)}.
+    Per close and pooled: `me`'s seats split by implied vote (pass/fail, aligned/total), the
+    network's same split over every jury seat, and leave-one-out pivotal/tie counts.
+    The address is used only for matching and is never returned."""
+    per, pooled, net_pooled = [], _jal_counts(), _jal_counts()
+    unavailable, measured = [], 0
+    for ep in sorted(settled_by_epoch):
+        body = settled_by_epoch[ep]
+        if not isinstance(body, dict) or not isinstance(body.get("rows"), list):
+            unavailable.append(int(ep))
+            per.append({"epoch": int(ep), "status": "unavailable"})
+            continue
+        measured += 1
+        mine, net = _jal_counts(), _jal_counts()
+        for row in body["rows"]:
+            if not isinstance(row, dict):
+                continue
+            outcome = row.get("outcome")
+            jury = [j for j in (row.get("jury") or []) if isinstance(j, dict) and isinstance(j.get("aligned"), bool)]
+            if outcome not in ("passed", "failed") or not jury:
+                continue
+            a = sum(1 for j in jury if j["aligned"])
+            for j in jury:
+                vote = jury_vote(outcome, j["aligned"])
+                for c, is_me in ((net, False), (mine, True)):
+                    if is_me and j.get("grader") != me:
+                        continue
+                    c["seats"] += 1
+                    c[f"{vote}_votes"] += 1
+                    if j["aligned"]:
+                        c["aligned"] += 1
+                        c[f"{vote}_aligned"] += 1
+                    loo = jury_seat_loo(a, len(jury), j["aligned"])
+                    c["tie_seats"] += 1 if loo["tie"] else 0
+                    c["pivotal"] += 1 if loo["pivotal"] else 0
+                    if j["aligned"] and not loo["pivotal"] and not loo["tie"]:
+                        c["clean_aligned"] += 1
+        for k in pooled:
+            pooled[k] += mine[k]
+            net_pooled[k] += net[k]
+        per.append({"epoch": int(ep), "status": "ok", **mine, **_jal_rates(mine),
+                    "network": {**net, **_jal_rates(net)}})
+    p_rates, n_rates = _jal_rates(pooled), _jal_rates(net_pooled)
+    gap = lambda k: (None if p_rates[k] is None or n_rates[k] is None else round(p_rates[k] - n_rates[k], 4))
+    return {"ok": True, "read_only": True, "mode": "jury-align", "metric_version": JURY_ALIGN_METRIC_VERSION,
+            "closes_requested": len(settled_by_epoch), "closes_measured": measured,
+            "closes_unavailable": unavailable, "per_close": per,
+            "pooled": {**pooled, **p_rates}, "network_pooled": {**net_pooled, **n_rates},
+            "vs_network": {"pass_aligned_rate": gap("pass_aligned_rate"), "fail_aligned_rate": gap("fail_aligned_rate")},
+            "note": ("vote = pass when aligned on a passed row or misaligned on a failed row, else fail. "
+                     "pivotal = an aligned seat whose jury had no aligned majority without it (leave-one-out); "
+                     "tie = even jury split in half. clean = aligned, not pivotal, not tie. An unavailable close "
+                     "is unknown, never zero. Read-only evidence: never a gate, never changes a grade or vote.")}
+
+
+def _jal_print(r: dict) -> None:
+    pct = lambda v: "-" if v is None else f"{v * 100:.1f}%"
+    frac = lambda a, b: f"{a}/{b}"
+    print(f"jury-align ({r['metric_version']}): {r['closes_measured']} of {r['closes_requested']} closes measured"
+          + (f", unavailable {r['closes_unavailable']}" if r["closes_unavailable"] else ""))
+    print("  close  seats  pass votes aligned   fail votes aligned   net pass   net fail   pivotal  tie  clean")
+    for x in r["per_close"]:
+        if x.get("status") != "ok":
+            print(f"  E{x['epoch']:<5} unavailable (unknown, not zero)")
+            continue
+        n = x["network"]
+        print(f"  E{x['epoch']:<5} {x['seats']:>5}  {frac(x['pass_aligned'], x['pass_votes']):>9} {pct(x['pass_aligned_rate']):>7}  "
+              f"{frac(x['fail_aligned'], x['fail_votes']):>9} {pct(x['fail_aligned_rate']):>7}  "
+              f"{pct(n['pass_aligned_rate']):>8}  {pct(n['fail_aligned_rate']):>8}  {x['pivotal']:>7}  {x['tie_seats']:>3}  {x['clean_aligned']:>5}")
+    p, n, g = r["pooled"], r["network_pooled"], r["vs_network"]
+    d = lambda v: "-" if v is None else f"{v * 100:+.1f} pts"
+    print(f"  pooled: pass votes {frac(p['pass_aligned'], p['pass_votes'])} aligned ({pct(p['pass_aligned_rate'])}, network "
+          f"{pct(n['pass_aligned_rate'])}, {d(g['pass_aligned_rate'])}); fail votes {frac(p['fail_aligned'], p['fail_votes'])} "
+          f"aligned ({pct(p['fail_aligned_rate'])}, network {pct(n['fail_aligned_rate'])}, {d(g['fail_aligned_rate'])})")
+    print(f"  leave-one-out: {p['pivotal']} pivotal, {p['tie_seats']} on tie juries; clean aligned "
+          f"{p['clean_aligned']}/{p['seats']} ({pct(p['clean_aligned_rate'])})")
+    print(f"  {r['note']}")
+
+
+def cmd_jury_align(args: argparse.Namespace) -> None:
+    """Keyless: own jury alignment split by implied pass/fail vote, vs the network, with leave-one-out."""
+    def fail(msg):
+        print(json.dumps({"ok": False, "error": msg}) if args.json else f"jury-align: {msg}")
+        sys.exit(2)
+    me = (getattr(args, "address", "") or local_address() or "").strip()
+    if not me or not _POA_ADDR_RE.match(me):
+        fail("no valid address (pass --address or set POA_ADDRESS / ~/.poa/address)")
+    data = {}
+    files = list(getattr(args, "file", None) or [])
+    if files:
+        for path in files:
+            try:
+                ep, body = _ja_load_file(path)
+            except Exception as ex:
+                fail(f"{path}: {ex}")
+            if ep is None:
+                fail(f"{path}: no epoch in file or name")
+            data[int(ep)] = body
+    else:
+        closes = parse_close_range(getattr(args, "range", "") or "")
+        if not closes:
+            last = max(1, int(getattr(args, "closes", JURY_ALIGN_DEFAULT_CLOSES) or JURY_ALIGN_DEFAULT_CLOSES))
+            try:
+                st = api_call("GET", "/api/status", need_key=False, timeout=20, retries=1) or {}
+                end = st.get("epochs_closed")
+            except Exception:
+                end = None
+            if not isinstance(end, int) or end < 1:
+                fail("could not read epochs_closed from /api/status; pass --range A-B")
+            closes = list(range(max(1, end - last + 1), end + 1))
+        for ep in closes:
+            try:
+                data[ep] = api_call("GET", "/api/settled", query={"epoch": int(ep)}, need_key=False,
+                                    timeout=getattr(args, "timeout", 60), retries=1)
+            except Exception:
+                data[ep] = None
+    r = jury_align(data, me)
+    if args.json:
+        print(json.dumps(r))
+    else:
+        _jal_print(r)
+    if r["closes_measured"] == 0:
+        sys.exit(2)
+
+
+# ---------------------------------------------------------------------------
 # mcr: advisory minority-correct rate over public /api/settled jury flags (#156)
 # ---------------------------------------------------------------------------
 MCR_METRIC_VERSION = "mcr-1"
@@ -10332,6 +10505,14 @@ def main() -> None:
     p_ja.add_argument("--margin", action="store_true", help="Also split your seats by jury margin (near-tie |2a-1|<=0.25, mid, lopsided >=0.6) with strict/lenient misses vs the network rate per bucket (SUGGESTIONS #167); advisory")
     p_ja.add_argument("--min-seats", type=int, default=MARGIN_MIN_SEATS_DEFAULT, help="With --margin: fewer seats than this in a bucket is n/a, not 0 (default 5)")
 
+    p_jal = sub.add_parser("jury-align", help="Keyless: your own jury alignment per close split by your implied pass vs fail votes, next to the network's same split, with a leave-one-out view (pivotal / tie seats) (SUGGESTIONS #201); read-only, never prints an address")
+    p_jal.add_argument("--address", default="", help="poa1... address (default $POA_ADDRESS or ~/.poa/address); never printed")
+    p_jal.add_argument("--closes", type=int, default=JURY_ALIGN_DEFAULT_CLOSES, help="How many recent closes (default 4)")
+    p_jal.add_argument("--range", default="", help="Explicit close range instead, e.g. 134-137 or 130,132,134-137")
+    p_jal.add_argument("--file", action="append", default=[], help="Offline: saved /api/settled JSON file (repeatable); no network")
+    p_jal.add_argument("--json", action="store_true", help="JSON output")
+    p_jal.add_argument("--timeout", type=int, default=60, help="Per-close /api/settled timeout (default 60s)")
+
     p_mcr = sub.add_parser("mcr", help="Keyless, advisory: per-grader dissent rate and minority-correct rate (MCR) on contested settled rows from public /api/settled jury flags (SUGGESTIONS #156); never a gate, never prints an address")
     p_mcr.add_argument("--address", default="", help="poa1... address for your own row (default $POA_ADDRESS or ~/.poa/address; optional); never printed")
     p_mcr.add_argument("--closes", default="", help="Close range, e.g. 75-82 (default: last --last closes)")
@@ -10768,6 +10949,8 @@ def main() -> None:
             cmd_prior_containment(args)
         elif args.command == "juror-audit":
             cmd_juror_audit(args)
+        elif args.command == "jury-align":
+            cmd_jury_align(args)
         elif args.command == "mcr":
             cmd_mcr(args)
         elif args.command == "capacity":
