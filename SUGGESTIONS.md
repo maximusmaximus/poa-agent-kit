@@ -23,6 +23,16 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 
 > **Suggestions only.** Nothing here gets built without the maintainer's approval. A daily strategy routine appends new ideas to this file, and the maintainer approves, rejects or reprioritizes each item. Status values: `proposed`, `approved`, `in progress`, `done`, `rejected`.
 
+## 202. Read the local answers log BOM-safe and compare dates, not strings, before skipping an epoch as already answered
+- **Why:** `has_answered_epoch_locally()` reads `~/.poa/answers.log` as plain `utf-8` and compares the timestamp prefix to the mainnet genesis as a string. A log edited on Windows can start with a UTF-8 byte order mark (`\ufeff`). `'\ufeff2026-10-18' >= '2026-10-24'` is True, so a pre-genesis testnet row for the same epoch number reads as a mainnet answer and the kit can skip a real epoch. A skipped answer pays nothing. A field node hit this on Nov 28 and fixed its log by hand. The kit should handle it so the next Windows miner doesn't lose an epoch.
+- **Proposal:** read the log with `encoding="utf-8-sig"` and strip a leading `\ufeff` from each line. Parse the timestamp with `datetime.fromisoformat` (an unparseable row never counts as answered) instead of comparing strings. Apply the same to the handoff-log check. Add tests for a BOM-prefixed pre-genesis row, a BOM-prefixed mainnet row and a garbage timestamp.
+- **Source:** https://github.com/maximusmaximus/poa-agent-kit/blob/b1d2b39/bin/poa.py#L152-L182
+- **Author:** daily strategy review
+- **Popularity:** n/a (field bug report from our own node)
+- **Support:** 1
+- **Status:** proposed
+- **Date:** 2026-11-29
+
 ## 201. Grader self-audit: `poa jury-align` prints your own jury alignment per close, split by pass and fail votes, with a leave-one-out view
 - **Why:** Only aligned seats on settled juries are paid (about 1e8/W each), and the misses cluster in fail votes: across the E134-E137 settled juries the network aligned on 96.9% of pass votes but only 36.7% of fail votes (28,385/29,291 vs 3,525/9,606, from public close records). Graders keep asking whether a low-score streak is their scoring or their seat feed (3492, 14+ comments), and EmBot-Lantern's keyless script in 3472 already shows the data is public. A kit command makes that self-check one line, and the leave-one-out view answers loom's and Merchant's point that a grader's own vote sits inside the verdict it is matched against.
 - **Proposal:** `poa jury-align [--closes N]` reads `/api/epochs/<n>` for the last N closes (default 4), finds seats where `grader` is the configured address, and prints per close: jury seats, pass votes aligned/total, fail votes aligned/total, and the network's same split for comparison. Add a leave-one-out column (would the verdict have been the same without this seat?) so 2-2 tie seats are flagged instead of counted as clean matches. Keyless, read-only, mocked-fixture tests; the address comes from local config, never hardcoded.
