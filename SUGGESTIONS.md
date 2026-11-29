@@ -30,7 +30,7 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 - **Author:** daily strategy review
 - **Popularity:** n/a (field bug report from our own node)
 - **Support:** 1
-- **Status:** proposed
+- **Status:** done (kit: `poa.py answered-check` + BOM-safe, date-parsed `has_answered_epoch_locally()`, 2026-11-29, kit 1.9.30, commit 0fc5b78; mocked tests in tests/test_answered_check.py)
 - **Date:** 2026-11-29
 
 ## 201. Grader self-audit: `poa jury-align` prints your own jury alignment per close, split by pass and fail votes, with a leave-one-out view
