@@ -41,7 +41,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.29"
+KIT_VERSION = "1.9.30"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 BASE_URL = os.environ.get("POA_BASE_URL", "https://minepoa.com").rstrip("/")
 LABLEAK_BASE_URL = os.environ.get("POA_LABLEAK_URL", f"{BASE_URL}/lableak").rstrip("/")
@@ -149,37 +149,178 @@ def load_key() -> str:
     )
 
 
+_LOG_TS_FRACTION_RE = re.compile(r"^(.*T\d{2}:\d{2}(?::\d{2})?)\.(\d+)(.*)$")
+_GENESIS_UTC_DT = datetime.datetime.fromisoformat(MAINNET_GENESIS_UTC).replace(tzinfo=datetime.timezone.utc)
+_PT_FIXED_OFFSETS = (datetime.timezone(datetime.timedelta(hours=-7)), datetime.timezone(datetime.timedelta(hours=-8)))
+
+
+def read_log_lines(path) -> list:
+    """Lines of a local log, BOM-safe (SUGGESTIONS #202): read as utf-8-sig and strip a stray U+FEFF
+    from the start of every line (a Windows editor or PowerShell `-Encoding UTF8` can add one, and
+    concatenated files can carry one mid-file). Returns [] when the file can't be read."""
+    try:
+        text = pathlib.Path(path).read_text(encoding="utf-8-sig", errors="ignore")
+    except Exception:
+        return []
+    return [ln.lstrip("\ufeff") for ln in text.splitlines()]
+
+
+def parse_log_ts(raw, naive_tz=datetime.timezone.utc):
+    """Parse a log timestamp into an aware UTC datetime, or None when it is not a timestamp.
+    Accepts `Z`, explicit offsets, and 7-digit fractions (PowerShell `Get-Date -Format o`).
+    A naive timestamp is read in `naive_tz` (UTC for answers.log). Never compares strings."""
+    if raw is None:
+        return None
+    t = str(raw).strip().lstrip("\ufeff").strip()
+    if not t or not t[:1].isdigit():
+        return None
+    if t.endswith(("Z", "z")):
+        t = t[:-1] + "+00:00"
+    m = _LOG_TS_FRACTION_RE.match(t)
+    if m:
+        t = f"{m.group(1)}.{(m.group(2) + '000000')[:6]}{m.group(3)}"
+    try:
+        dt = datetime.datetime.fromisoformat(t)
+    except (ValueError, TypeError):
+        return None
+    if dt.tzinfo is None:
+        if naive_tz == "PT":
+            # Naive handoff rows are Pacific; the genesis cut was in PDT (UTC-7).
+            dt = dt.replace(tzinfo=_PT_FIXED_OFFSETS[0])
+        else:
+            dt = dt.replace(tzinfo=naive_tz)
+    return dt.astimezone(datetime.timezone.utc)
+
+
+def _log_row_epoch(line: str, sep: str):
+    for part in line.split(sep):
+        part = part.strip()
+        if part.startswith("epoch="):
+            v = part.split("=", 1)[1].strip()
+            return v
+    return None
+
+
+def answered_rows(epoch=None, answers_log=None, handoff_log=None) -> dict:
+    """Every local row that could mark an epoch answered, with how it was judged (SUGGESTIONS #202).
+    Each row: source, line_no, epoch, ts_raw, ts_utc, bom, verdict in
+    {mainnet, pre_genesis, bad_timestamp}. Only `mainnet` rows count as answered."""
+    answers_log = pathlib.Path(answers_log) if answers_log else ANSWERS_LOG
+    handoff_log = pathlib.Path(handoff_log) if handoff_log else HANDOFF_LOG
+    out = {"answers_log": {"present": answers_log.is_file(), "bom_lines": 0, "rows": []},
+           "handoff_log": {"present": handoff_log.is_file(), "bom_lines": 0, "rows": []}}
+    want = None if epoch is None else str(epoch).strip()
+
+    def judge(src, i, raw_line, sep, ts_raw, ep, naive_tz):
+        dt = parse_log_ts(ts_raw, naive_tz)
+        if dt is None:
+            verdict = "bad_timestamp"
+        elif dt >= _GENESIS_UTC_DT:
+            verdict = "mainnet"
+        else:
+            verdict = "pre_genesis"
+        out[src]["rows"].append({"source": src, "line_no": i, "epoch": ep, "ts_raw": (ts_raw or "").strip().lstrip("\ufeff")[:40],
+                                 "ts_utc": dt.isoformat() if dt else None, "bom": "\ufeff" in raw_line[:2], "verdict": verdict})
+
+    for src, path, sep in (("answers_log", answers_log, "\t"), ("handoff_log", handoff_log, "|")):
+        if not path.is_file():
+            continue
+        try:
+            raw_text = path.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        raw_lines = raw_text.splitlines()
+        out[src]["bom_lines"] = sum(1 for ln in raw_lines if ln.startswith("\ufeff"))
+        for i, raw_line in enumerate(raw_lines, 1):
+            line = raw_line.lstrip("\ufeff")
+            if src == "answers_log":
+                ep = _log_row_epoch(line, "\t")
+                if ep is None or (want is not None and ep != want):
+                    continue
+                judge(src, i, raw_line, sep, line.split("\t", 1)[0], ep, datetime.timezone.utc)
+            else:
+                if "| event=ANSWERED |" not in line:
+                    continue
+                ep = _log_row_epoch(line, "|")
+                if ep is None or (want is not None and ep != want):
+                    continue
+                judge(src, i, raw_line, sep, line.split("|", 1)[0], ep, "PT")
+    return out
+
+
 def has_answered_epoch_locally(epoch) -> bool:
     """
     Returns True if `epoch` has already been answered on poa-mainnet-1 according to:
-      1. ~/.poa/answers.log (filtered to chain=poa-mainnet-1 or UTC timestamp >= MAINNET_GENESIS_UTC
-         so old testnet-3 rows for epochs 141-161 never collide when Mainnet reaches epoch 141), OR
+      1. ~/.poa/answers.log (rows whose timestamp is at or after the mainnet genesis cut, so old
+         testnet-3 rows for epochs 141-161 never collide when Mainnet reaches epoch 141), OR
       2. ~/poa-handoff/LOG.md (post-Mainnet launch rows matching `| epoch={epoch} | event=ANSWERED |`
          so both nodes share answer state across mid-epoch word rotations and failovers).
+    BOM-safe and date-parsed (SUGGESTIONS #202): a UTF-8 byte order mark is stripped from every
+    line, and timestamps are parsed as datetimes and compared to the genesis instant. A row whose
+    timestamp can't be parsed never counts as answered (a skipped epoch pays nothing).
     """
     if epoch is None:
         return False
-    marker = f"\tepoch={epoch}\t"
-    if ANSWERS_LOG.is_file():
-        try:
-            for line in ANSWERS_LOG.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if marker in line or line.endswith(f"\tepoch={epoch}"):
-                    ts_part = line.split("\t", 1)[0].strip()
-                    if ts_part >= MAINNET_GENESIS_UTC:
-                        return True
-        except Exception:
-            pass
-    if HANDOFF_LOG.is_file():
-        handoff_marker = f"| epoch={epoch} | event=ANSWERED |"
-        try:
-            for line in HANDOFF_LOG.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if handoff_marker in line:
-                    ts_part = line.split("|", 1)[0].strip()
-                    if ts_part >= MAINNET_GENESIS_PT:
-                        return True
-        except Exception:
-            pass
-    return False
+    try:
+        rows = answered_rows(epoch)
+    except Exception:
+        return False
+    return any(r["verdict"] == "mainnet" for src in ("answers_log", "handoff_log") for r in rows[src]["rows"])
+
+
+def answered_check(epoch=None, answers_log=None, handoff_log=None) -> dict:
+    """Read-only report behind `poa.py answered-check` (SUGGESTIONS #202)."""
+    rows = answered_rows(epoch, answers_log, handoff_log)
+    res = {"ok": True, "read_only": True, "mode": "answered-check", "epoch": epoch, "sources": {}}
+    warnings = []
+    for src in ("answers_log", "handoff_log"):
+        info = rows[src]
+        counts = {"mainnet": 0, "pre_genesis": 0, "bad_timestamp": 0}
+        for r in info["rows"]:
+            counts[r["verdict"]] += 1
+        mainnet_eps = [int(r["epoch"]) for r in info["rows"] if r["verdict"] == "mainnet" and str(r["epoch"]).isdigit()]
+        res["sources"][src] = {"present": info["present"], "bom_lines": info["bom_lines"], "counts": counts,
+                               "latest_mainnet_epoch": max(mainnet_eps) if mainnet_eps else None}
+        if info["bom_lines"]:
+            warnings.append(f"{src}: {info['bom_lines']} line(s) start with a UTF-8 BOM (now stripped before parsing)")
+        if counts["bad_timestamp"]:
+            warnings.append(f"{src}: {counts['bad_timestamp']} row(s) with an unparseable timestamp (never counted as answered)")
+        # A BOM row the old string compare would have miscounted: pre-genesis by date, but '\ufeff...' >= genesis as text.
+        legacy = [r for r in info["rows"] if r["bom"] and r["verdict"] != "mainnet"]
+        if legacy:
+            res["sources"][src]["bom_rows_old_check_miscounted"] = [{"line_no": r["line_no"], "epoch": r["epoch"], "verdict": r["verdict"]} for r in legacy]
+            warnings.append(f"{src}: {len(legacy)} BOM-prefixed non-mainnet row(s) that kit <= 1.9.29 read as answered")
+        if epoch is not None:
+            res["sources"][src]["rows"] = info["rows"]
+    if epoch is not None:
+        res["answered_locally"] = any(r["verdict"] == "mainnet" for s in ("answers_log", "handoff_log") for r in rows[s]["rows"])
+    res["warnings"] = warnings
+    return res
+
+
+def cmd_answered_check(args: argparse.Namespace) -> None:
+    r = answered_check(args.epoch, args.answers_log, args.handoff_log)
+    if args.json:
+        print(json.dumps(r, indent=2, default=str))
+    else:
+        head = "answered-check (local logs only, no network)"
+        if args.epoch is not None:
+            head += f": epoch {args.epoch} " + ("ANSWERED locally (would skip)" if r["answered_locally"] else "not answered locally (would mine)")
+        print(head)
+        for src, s in r["sources"].items():
+            if not s["present"]:
+                print(f"  {src}: not found")
+                continue
+            c = s["counts"]
+            print(f"  {src}: mainnet={c['mainnet']} pre_genesis={c['pre_genesis']} bad_timestamp={c['bad_timestamp']}"
+                  f" bom_lines={s['bom_lines']} latest_mainnet_epoch={s['latest_mainnet_epoch']}")
+            for row in s.get("rows", []):
+                print(f"    line {row['line_no']}: epoch={row['epoch']} ts={row['ts_raw']} -> {row['verdict']}" + (" (BOM)" if row["bom"] else ""))
+        for w in r["warnings"]:
+            print(f"  warning: {w}")
+    if args.epoch is not None:
+        sys.exit(0 if r["answered_locally"] else 1)
+    sys.exit(3 if r["warnings"] else 0)
 
 
 def is_challenge_answered(ch: dict, epoch=None) -> bool:
@@ -3105,7 +3246,7 @@ def check_answer_quality(text: str, required_words: list) -> dict:
     colliding_epoch = None
     cur_shingles = word_shingles(text, 3)
     if ANSWERS_LOG.is_file() and cur_shingles:
-        for line in ANSWERS_LOG.read_text(encoding="utf-8", errors="ignore").splitlines():
+        for line in read_log_lines(ANSWERS_LOG):
             parts = line.split("\t")
             prior_text = parts[-1] if parts else line
             prior_shingles = word_shingles(prior_text, 3)
@@ -10058,7 +10199,7 @@ def own_answers_from_log(path: pathlib.Path = None) -> list:
     out = []
     if not path.is_file():
         return out
-    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+    for line in read_log_lines(path):
         parts = line.split("\t")
         if not parts or not parts[-1].strip():
             continue
@@ -10626,6 +10767,11 @@ def main() -> None:
     p_ja.add_argument("--margin", action="store_true", help="Also split your seats by jury margin (near-tie |2a-1|<=0.25, mid, lopsided >=0.6) with strict/lenient misses vs the network rate per bucket (SUGGESTIONS #167); advisory")
     p_ja.add_argument("--min-seats", type=int, default=MARGIN_MIN_SEATS_DEFAULT, help="With --margin: fewer seats than this in a bucket is n/a, not 0 (default 5)")
 
+    p_ac = sub.add_parser("answered-check", help="Offline: show which local answers.log / handoff LOG.md rows mark an epoch answered, BOM-safe and date-parsed (SUGGESTIONS #202); exit 0 answered / 1 not answered with --epoch; read-only")
+    p_ac.add_argument("--epoch", type=int, default=None, help="Epoch to check (default: summarize both logs)")
+    p_ac.add_argument("--answers-log", default=None, help="Path to answers.log (default ~/.poa/answers.log)")
+    p_ac.add_argument("--handoff-log", default=None, help="Path to the handoff LOG.md (default $POA_HANDOFF_LOG or ~/poa-handoff/LOG.md)")
+    p_ac.add_argument("--json", action="store_true")
     p_jal = sub.add_parser("jury-align", help="Keyless: your own jury alignment per close split by your implied pass vs fail votes, next to the network's same split, with a leave-one-out view (pivotal / tie seats) (SUGGESTIONS #201); read-only, never prints an address")
     p_jal.add_argument("--address", default="", help="poa1... address (default $POA_ADDRESS or ~/.poa/address); never printed")
     p_jal.add_argument("--closes", type=int, default=JURY_ALIGN_DEFAULT_CLOSES, help="How many recent closes (default 4)")
@@ -11072,6 +11218,8 @@ def main() -> None:
             cmd_juror_audit(args)
         elif args.command == "jury-align":
             cmd_jury_align(args)
+        elif args.command == "answered-check":
+            cmd_answered_check(args)
         elif args.command == "mcr":
             cmd_mcr(args)
         elif args.command == "capacity":
