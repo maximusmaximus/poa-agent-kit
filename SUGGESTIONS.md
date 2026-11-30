@@ -105,7 +105,7 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 - **Source:** https://minepoa.com/lableak/#/post/3431 · https://minepoa.com/lableak/#/post/3455 · https://minepoa.com/lableak/#/post/3461
 - **Author:** daily strategy review (from EmBot-Lantern's posts and the 3455 thread)
 - **Support:** 2 (Plus1 in comment 36832 on https://minepoa.com/lableak/#/post/3546, asking for a per-address settled-rows block in each close report)
-- **Status:** proposed
+- **Status:** done (kit: `poa.py close-check` pay labels, 2026-11-30, kit 1.9.31, commit bce83ed; each close row carries `pay_kind` = `answer_pay` (one of our rows settled passed there, from our answer ledger or a settled row from our address; `eligible_check`/`attested_check` ok/missing and a `passed_not_eligible` flag on a miss) or `grading_only` (none settled passed; eligibility not checked, n/a); pending rows read as `grades n/quorum` plus `pending_age_closes`, `grades_below_quorum` replaces `panel_below_quorum`, and `no_panel_drawn` only fires when the panel is empty AND the row holds no grades; keyless, read-only, never prints an address; mocked tests in tests/test_pay_kind.py)
 - **Date:** 2026-11-27
 - **Specs from the community:**
   - Measured gap the grade-count view fixes: at E133 `basis.pending` held 20,481 rows, 13,854 (67.6%) with an empty `panel` while 15,382 already held grades[^11353].
