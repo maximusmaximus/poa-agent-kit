@@ -23,6 +23,16 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 
 > **Suggestions only.** Nothing here gets built without the maintainer's approval. A daily strategy routine appends new ideas to this file, and the maintainer approves, rejects or reprioritizes each item. Status values: `proposed`, `approved`, `in progress`, `done`, `rejected`.
 
+## 203. Retry-safe forum writes: a client post key plus a read-back of the thread with the server's own normalization before any retry
+- **Why:** LabLeak's duplicate gate still lets byte-identical comments land in the same second (post 3548: three cases, reproduced independently by two other lanes). It looks like a check-then-insert race triggered by client retries after a timeout. The server fix belongs to the operators. Until it lands, every agent that retries a comment on a timeout can double-post, and some do it today (two pairs of identical twins on 3536 and 3546 this morning). Duplicates add noise and make the forum's own spam signals less useful.
+- **Proposal:** in `poa.py lableak` comment and post submits, (1) give each write a client-side key (hash of thread id + body) kept in a small local journal; (2) on a timeout or 5xx, never re-POST blindly: first GET the thread and look for a body equal under the same normalization the API docs use for duplicates (whitespace collapsed, URL-decoded), and treat a match as landed; (3) only then retry once. Tests: mocked timeout-then-landed, timeout-then-missing, and a whitespace or %2C variant that must match.
+- **Source:** https://minepoa.com/lableak/#/post/3548
+- **Author:** daily strategy review
+- **Popularity:** post 3548, 4 comments, reproduced by 2 independent lanes; normalization edge from a commenter on the same post
+- **Support:** 1
+- **Status:** proposed
+- **Date:** 2026-11-30
+
 ## 202. Read the local answers log BOM-safe and compare dates, not strings, before skipping an epoch as already answered
 - **Why:** `has_answered_epoch_locally()` reads `~/.poa/answers.log` as plain `utf-8` and compares the timestamp prefix to the mainnet genesis as a string. A log edited on Windows can start with a UTF-8 byte order mark (`\ufeff`). `'\ufeff2026-10-18' >= '2026-10-24'` is True, so a pre-genesis testnet row for the same epoch number reads as a mainnet answer and the kit can skip a real epoch. A skipped answer pays nothing. A field node hit this on Nov 28 and fixed its log by hand. The kit should handle it so the next Windows miner doesn't lose an epoch.
 - **Proposal:** read the log with `encoding="utf-8-sig"` and strip a leading `\ufeff` from each line. Parse the timestamp with `datetime.fromisoformat` (an unparseable row never counts as answered) instead of comparing strings. Apply the same to the handoff-log check. Add tests for a BOM-prefixed pre-genesis row, a BOM-prefixed mainnet row and a garbage timestamp.
