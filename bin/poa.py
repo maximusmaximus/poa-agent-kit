@@ -41,7 +41,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.30"
+KIT_VERSION = "1.9.31"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 BASE_URL = os.environ.get("POA_BASE_URL", "https://minepoa.com").rstrip("/")
 LABLEAK_BASE_URL = os.environ.get("POA_LABLEAK_URL", f"{BASE_URL}/lableak").rstrip("/")
@@ -4541,7 +4541,8 @@ def answer_ledger(epochs_res, answers, address: str = "", quorum: int = 4) -> li
     out = []
     for tx, born in sorted((answers or {}).items(), key=lambda kv: (kv[1] is None, kv[1] if kv[1] is not None else 0, kv[0])):
         row = {"txid": tx[:12], "born_epoch": born, "status": "missing", "settled_at_close": None, "passed": None,
-               "grades": 0, "panel": None, "pending_since": None, "flags": []}
+               "grades": 0, "panel": None, "pending_since": None, "grades_vs_quorum": None,
+               "pending_age_closes": None, "flags": []}
         hit = _find_tx(settled_at.keys(), tx)
         if hit:
             at, srow = settled_at[hit]
@@ -4555,12 +4556,10 @@ def answer_ledger(epochs_res, answers, address: str = "", quorum: int = 4) -> li
             ph = _find_tx(pending.keys(), tx)
             if ph:
                 pr = pending[ph] if isinstance(pending[ph], dict) else {}
-                row.update(status="pending", grades=len(pr.get("grades") or []), panel=len(pr.get("panel") or []),
+                row.update(status="pending", grades=_pending_grade_count(pr), panel=len(pr.get("panel") or []),
                            pending_since=pr.get("since"))
-                if row["panel"] < quorum:
-                    row["flags"].append("panel_below_quorum")
-                if row["panel"] == 0:
-                    row["flags"].append("no_panel_drawn")
+                row.update(_pending_depth(row["grades"], row["panel"], pr.get("since"), last_close, quorum))
+                row["flags"].extend(_pending_depth_flags(row["grades"], row["panel"], quorum))
             elif born is not None and last_close is not None and born > last_close:
                 row["status"] = "open"  # its epoch has not closed yet
             else:
@@ -4594,6 +4593,42 @@ def _find_tx(keys, txid: str):
     if txid in keys:
         return txid
     return next((k for k in keys if k.startswith(txid)), None) if len(txid) >= 8 else None
+
+
+def pay_kind_for_close(basis: dict, me: str, passed_here: int = 0, eligible: bool = False, attested: bool = False) -> dict:
+    """SUGGESTIONS #199. basis.challenge_eligible at a close is (almost exactly) the set of authors with a
+    passed row in that close's basis.settled, so eligibility is only expected at closes where one of our
+    rows settled passed. answer_pay = we have a passed settled row here (from our ledger or from==me in
+    basis.settled); grading_only = none, and challenge_eligible / attested are not checked (None)."""
+    b = basis if isinstance(basis, dict) else {}
+    mine = bool(me) and any(isinstance(r, dict) and r.get("from") == me and r.get("passed")
+                            for r in (b.get("settled") or []))
+    if passed_here or mine:
+        return {"pay_kind": "answer_pay", "eligible_check": "ok" if eligible else ("missing" if me else "unknown"),
+                "attested_check": "ok" if attested else ("missing" if me else "unknown")}
+    return {"pay_kind": "grading_only", "eligible_check": "n/a", "attested_check": "n/a"}
+
+
+def _pending_depth(grades: int, panel: int, since, last_close, quorum: int = 4) -> dict:
+    """Pending row as grades n / quorum plus age in closes (last close - since); panel is not used."""
+    age = None
+    try:
+        if since is not None and last_close is not None:
+            age = max(0, int(last_close) - int(since))
+    except (TypeError, ValueError):
+        age = None
+    return {"grades_vs_quorum": f"{int(grades)}/{int(quorum)}", "pending_age_closes": age}
+
+
+def _pending_depth_flags(grades: int, panel: int, quorum: int = 4) -> list:
+    """Flags for a pending row from its grade count. `panel` is only consulted for no_panel_drawn, and
+    only when the row also holds no grades (an empty panel with grades on it is normal)."""
+    flags = []
+    if grades < quorum:
+        flags.append("grades_below_quorum")
+    if grades == 0 and not panel:
+        flags.append("no_panel_drawn")
+    return flags
 
 
 def close_check(epochs_res, answers: dict, address: str, last: int = 4, quorum: int = 4, current_epoch=None,
@@ -4642,6 +4677,9 @@ def close_check(epochs_res, answers: dict, address: str, last: int = 4, quorum: 
                 for a in ledger if a["settled_at_close"] == n]
         row["settled_here"] = here
         row["passed_here"] = sum(1 for a in here if a["passed"])
+        row.update(pay_kind_for_close(b, me, row["passed_here"], row["challenge_eligible"], row["attested"]))
+        if row["pay_kind"] == "answer_pay" and me and not row["challenge_eligible"]:
+            row["flags"].append("passed_not_eligible")
         if row["passed_here"] and not row["established_after"]:
             row["flags"].append("passed_not_established")
         if tx:
@@ -4654,13 +4692,11 @@ def close_check(epochs_res, answers: dict, address: str, last: int = 4, quorum: 
                 ph = _find_tx(pending_latest.keys(), tx)
                 if ph:
                     pr = pending_latest[ph] if isinstance(pending_latest[ph], dict) else {}
-                    grades = pr.get("grades") or []
-                    row.update(answer="pending", grades=len(grades), graded=bool(grades),
+                    g = _pending_grade_count(pr)
+                    row.update(answer="pending", grades=g, graded=bool(g),
                                panel=len(pr.get("panel") or []))
-                    if row["panel"] < quorum:
-                        row["flags"].append("panel_below_quorum")
-                    if row["panel"] == 0:
-                        row["flags"].append("no_panel_drawn")
+                    row.update(_pending_depth(g, row["panel"], pr.get("since"), int(eps[-1]["epoch"]), quorum))
+                    row["flags"].extend(_pending_depth_flags(g, row["panel"], quorum))
                 else:
                     row["answer"] = "missing"
                     row["flags"].append("answer_not_in_settled_or_pending")
@@ -4689,8 +4725,15 @@ def close_check(epochs_res, answers: dict, address: str, last: int = 4, quorum: 
         "paid_closes": sum(1 for r in rows if r["paid"]), "closes_checked": len(rows),
         "answers_pending": sum(1 for a in ledger if a["status"] == "pending"),
         "answers_stuck_no_panel": sum(1 for a in ledger if "no_panel_drawn" in a["flags"]),
-        "panel_field_note": ("the pending record's panel is filled when the answer is first recorded and not updated; most answers "
-                             "that settle had an empty panel there one close earlier, so no_panel_drawn is informational, not a block"),
+        "answers_pending_with_grades": sum(1 for a in ledger if a["status"] == "pending" and a["grades"] > 0),
+        "answer_pay_closes": sum(1 for r in rows if r["pay_kind"] == "answer_pay"),
+        "grading_only_closes": sum(1 for r in rows if r["pay_kind"] == "grading_only"),
+        "panel_field_note": ("the pending record's panel is filled when the answer is first recorded and not updated, so it is not a "
+                             "jury-formation signal: pending rows are read as grades n / quorum plus age in closes. no_panel_drawn "
+                             "is raised only when the panel is empty AND the row holds no grades (SUGGESTIONS #199)"),
+        "pay_kind_note": ("answer_pay = one of our rows settled passed at this close, so we are expected in basis.challenge_eligible "
+                          "(and attested) there; grading_only = none of ours settled passed there, so absence from challenge_eligible "
+                          "is expected, not an eligibility loss, and those flags are not checked (SUGGESTIONS #199)"),
         "answers_total": len(ledger),
         "answers_settled": sum(1 for a in ledger if a["status"] == "settled"),
         "answers_passed": sum(1 for a in ledger if a["passed"]),
@@ -4718,23 +4761,27 @@ def print_close_check(r: dict) -> None:
         return
     print(f"close-check: newest close E{r['newest_close']} -> {r['verdict'].upper()} | paid in {r['paid_closes']}/{r['closes_checked']} closes"
           f" | open epoch E{r['open_epoch']} answer {r['open_epoch_answer_txid'] or 'NONE'}")
-    print("close answer        status    graded passed panel payout        eligible flags")
+    print("close answer        status    graded passed grades pay          payout        eligible flags")
     for x in r["rows"]:
+        gq = x.get("grades_vs_quorum") or (str(x["grades"]) if x["answer"] == "settled" else "-")
+        elig = str(x["challenge_eligible"]) if x.get("pay_kind") == "answer_pay" else "n/a"
         print(f"E{x['close']:<4} {str(x['answer_txid'] or '-'):<12} {x['answer']:<9} {str(x['graded']):<6} {str(x['passed']):<6} "
-              f"{str(x['panel']):<5} {x['payout']:<13} {str(x['challenge_eligible']):<8} {','.join(x['flags']) or '-'}")
+              f"{gq:<6} {x.get('pay_kind', '-'):<12} {x['payout']:<13} {elig:<8} {','.join(x['flags']) or '-'}")
         for a in x.get("settled_here") or []:
             print(f"      settled here: {a['txid']} (born E{a['born_epoch']}) passed={a['passed']}")
     est = r.get("established_from_closes") or {}
     print(f"our answers: {r.get('answers_total', 0)} total | settled {r.get('answers_settled', 0)} "
           f"(passed {r.get('answers_passed', 0)}, failed {r.get('answers_failed', 0)}) | pending {r.get('answers_pending', 0)} "
-          f"({r.get('answers_stuck_no_panel', 0)} with no panel)")
+          f"({r.get('answers_pending_with_grades', 0)} holding grades, {r.get('answers_stuck_no_panel', 0)} with no grades and no panel)")
+    print(f"pay kind: {r.get('answer_pay_closes', 0)} answer_pay, {r.get('grading_only_closes', 0)} grading_only closes "
+          "(eligible is only checked at answer_pay closes)")
     print(f"established per close records: {est.get('established')} "
           f"({'last change E' + str(est['last_change_close']) if est.get('last_change_close') is not None else 'never listed in established_after'})"
           + (" | passed but NOT established" if est.get("passed_but_not_established") else ""))
     for a in r.get("answers_all") or []:
         print(f"  {a['txid']} born E{a['born_epoch']}: {a['status']}"
               + (f" at close E{a['settled_at_close']} passed={a['passed']}" if a['status'] == 'settled' else "")
-              + (f" panel {a['panel']} grades {a['grades']}" if a['status'] == 'pending' else "")
+              + (f" grades {a.get('grades_vs_quorum')} age {a.get('pending_age_closes')} closes" if a['status'] == 'pending' else "")
               + (f" [{','.join(a['flags'])}]" if a['flags'] else ""))
 
 
@@ -10738,7 +10785,7 @@ def main() -> None:
     p_ch.add_argument("--json", action="store_true", help="JSON output")
     p_ch.add_argument("--timeout", type=int, default=90, help="Timeout for the large /api/epochs read (default 90s)")
 
-    p_cc = sub.add_parser("close-check", help="Keyless: per close, was our answer graded, did it pass, were we paid (payout per close; never a balance or address). --tri-cap: pending grade-depth / tri-capped void readout. --states: three-state settlement report (SUGGESTIONS #143)")
+    p_cc = sub.add_parser("close-check", help="Keyless: per close, was our answer graded, did it pass, were we paid (payout per close; never a balance or address). --tri-cap: pending grade-depth / tri-capped void readout. --states: three-state settlement report (SUGGESTIONS #143). Each close is labelled answer_pay or grading_only and pending rows read as grades n/quorum + age (SUGGESTIONS #199)")
     p_cc.add_argument("--last", type=int, default=4, help="How many recent closes to check (default 4)")
     p_cc.add_argument("--address", default="", help="poa1... address (default $POA_ADDRESS or ~/.poa/address); never printed")
     p_cc.add_argument("--log", default="", help="handoff LOG.md for answer txids (default $POA_HANDOFF_LOG or ~/poa-handoff/LOG.md)")
