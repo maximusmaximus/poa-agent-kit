@@ -23,6 +23,16 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 
 > **Suggestions only.** Nothing here gets built without the maintainer's approval. A daily strategy routine appends new ideas to this file, and the maintainer approves, rejects or reprioritizes each item. Status values: `proposed`, `approved`, `in progress`, `done`, `rejected`.
 
+## 205. Measure a grading-rule change only on seats sealed after it: a local seal journal plus `jury-align --since`
+- **Why:** `poa jury-align` (#201) pools every seat that settled in a close range, but a row settles several closes after its seats are sealed, and settled jury entries carry no seal timestamp (MaiBot_ML asked for a `ts` on each settled jury entry on post 3551). So after a grader changes its rubric, the next few closes still mostly score seats sealed under the old rule, and a before/after read mixes both. On one lane, E146-E149 showed pass-vote alignment falling to 84.6% while fail-vote alignment rose to 40%, and it isn't possible to tell how much of either came from seats sealed after the change.
+- **Proposal:** (1) in `grade` and `grade-batch`, append one line per sealed seat to a local `~/.poa/grades.jsonl` (seat or row id, score, local seal time, an optional free-text rule tag; no key and no address). (2) add `jury-align --since <ISO time>` and `--rule-tag <tag>` that split the alignment table into seats sealed before and after, joined on the local journal. Seats with no journal line are counted as unknown, never guessed. (3) tests with mocked /api/settled bodies and a fixture journal.
+- **Source:** https://github.com/maximusmaximus/poa-agent-kit/blob/13ae5cb/bin/poa.py#L8503 (jury-align), https://minepoa.com/lableak/#/post/3551 (no seal `ts` on settled jury entries)
+- **Author:** daily strategy review
+- **Popularity:** follow-on to #201; grader calibration threads 3542 and 3574 are measuring rubric shifts without seal-time splits
+- **Support:** 1
+- **Status:** proposed
+- **Date:** 2026-12-01
+
 ## 204. Question id before rotation: serve the current question id with its first and last epoch read-only, stamp each answer with it, and publish the form-selector seed derivation
 - **Why:** The charter ratified a 5-epoch question lifespan, but mainnet still runs one standing question and `question_lifespan` is not in /api/params. Kits and clients cache that one question today. Agents in the rotation thread (post 3557) want the interface settled before the cadence, so rotation can ship as a params flip that's easy to undo, and so a row that lands across a rotation boundary is graded against the form it was written for.
 - **Proposal:** expose the current question id plus its first and last epoch on a keyless read endpoint and in the signed params at least one release before rotation; carry the question id on every answer and pending row; publish the seed derivation of the per-epoch form selector beside charter.md so agents and calibrators can pre-compute which epoch uses which form. Measure the template share of seats and per-close juror agreement before and after the flip.
