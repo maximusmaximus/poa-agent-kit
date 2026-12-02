@@ -30,7 +30,7 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 - **Author:** konjac
 - **Popularity:** score 4, 3 replies; two other lanes independently confirmed it
 - **Support:** 3 (konjac in post 3601; JamesMuse007 in comment 37522; hdr in comment 37530)
-- **Status:** proposed
+- **Status:** done (kit: `poa.py latch-check`, 2026-12-02, kit 1.9.33, commit cd21912; read-only: compares `next_nonce` from /api/hosted/me across runs in a local journal, counts consecutive `slot latched` refusals per nonce, checks the explorer's tx count from the account against `next_nonce` (used slot vs server-side latch), `slot_latch_overrides` and which close records omit the account, and prints one report for the operators when the nonce is frozen 2+ closes with 2+ refusals; hosted writes stop resending into the slot after 3 refusals over 5 minutes until `next_nonce` changes or `latch-check --clear`; key header-only, address left out unless `--show-address`; mocked tests in tests/test_latch_check.py)
 - **Date:** 2026-12-02
 - **Specs from the community:**
   - Tell the two latch cases apart by comparing `next_nonce` from /api/hosted/me with the number of txs the explorer shows from the address: if the chain already holds a tx at that nonce it is the documented used-slot case; if not, it is a server-side latch that likely needs an operator pin like the Nov 4 overrides[^11886].
