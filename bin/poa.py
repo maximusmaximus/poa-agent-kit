@@ -7721,11 +7721,11 @@ def cmd_latch_check(args: argparse.Namespace) -> None:
         done = latch_clear("manual --clear")
         print(json.dumps({"ok": True, "cleared": done}) if args.json else f"latch-check: {'cleared the recorded refusals' if done else 'nothing recorded'}")
         return
+    read_err = None
     try:
         me = api_call("GET", "/api/hosted/me", timeout=30, retries=1)
     except Exception as ex:
-        me = None
-        err = redact(str(ex))[:200]
+        me, read_err = None, redact(str(ex))[:200]
     me = me if isinstance(me, dict) else {}
     nn = _as_int(me.get("next_nonce"))
     ep = _as_int(me.get("epoch"))
@@ -7750,6 +7750,8 @@ def cmd_latch_check(args: argparse.Namespace) -> None:
         explorer = explorer_get(f"/api/explorer/address/{me_addr}?sort=new")
     r = latch_report(me_addr, nn, ep, j, params, epochs, explorer, now=now, epoch_seconds=secs,
                      show_address=bool(getattr(args, "show_address", False)))
+    if read_err and nn is None:
+        r["read_error"] = read_err
     if r["verdict"] == "override-listed":
         j["refusals"], j["cleared"] = None, {"at": int(now), "why": "operator pin listed"}
     if nn is not None and not getattr(args, "no_record", False):
@@ -7762,6 +7764,8 @@ def cmd_latch_check(args: argparse.Namespace) -> None:
     else:
         print(f"latch-check: {r['verdict']}" + (f" (next_nonce {nn}, close {ep}; {r['latched_refusals']} latched refusal(s), frozen {r['closes_stuck']} close(s); explorer: {r['explorer_case']})" if nn is not None else ""))
         print(f"  {r.get('advice')}")
+        if r.get("read_error"):
+            print(f"  read error: {r['read_error']}")
         if r.get("report"):
             print("--- report (copy from here) ---")
             print(r["report"])
