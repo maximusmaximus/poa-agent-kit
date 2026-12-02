@@ -41,7 +41,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.32"
+KIT_VERSION = "1.9.33"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 
 # Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
@@ -1863,6 +1863,136 @@ def lease_status(me: str = None) -> dict:
     out.pop("action", None)
     return out
 
+# ---------------------------------------------------------------------------
+# Latch self-check (SUGGESTIONS #207). A "slot latched" refusal means a checkpoint already closed that nonce slot
+# for good (no competing tx at it was accepted, operator comment 37585 on post 3601): every later tx at that nonce is
+# refused, balance and history are untouched, and the hosted next_nonce never moves. Resubmitting only burns
+# attempts. This local journal remembers consecutive `slot latched` refusals per nonce; after LATCH_STOP_AFTER of
+# them over LATCH_STOP_MIN_S the kit stops sending (kind "nonce", safe: nothing is sent) until /api/hosted/me shows a
+# different next_nonce or `poa.py latch-check --clear` is run. Never touches money, never prints a key or address.
+# ---------------------------------------------------------------------------
+LATCH_STOP_AFTER = int(os.environ.get("POA_LATCH_STOP_AFTER", "3"))
+LATCH_STOP_MIN_S = float(os.environ.get("POA_LATCH_STOP_MIN_S", "300"))
+LATCH_STUCK_CLOSES = 2        # a frozen nonce counts as stuck after this many closes
+LATCH_REPORT_MIN_REFUSALS = 2  # consecutive refusals at the frozen nonce before a report is written
+LATCH_OBS_KEEP = 60
+LATCH_MARKER_RE = re.compile(r"slot latched", re.I)
+LATCH_HEIGHT_RE = re.compile(r"slot-winners\s+h(\d+)", re.I)
+
+
+def latch_guard_enabled() -> bool:
+    return os.environ.get("POA_LATCH_GUARD", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def latch_path() -> pathlib.Path:
+    return POA_DIR / "cache" / "latch-check.json"
+
+
+def latch_load() -> dict:
+    try:
+        d = json.loads(latch_path().read_text(encoding="utf-8"))
+    except Exception:
+        d = {}
+    if not isinstance(d, dict):
+        d = {}
+    d["v"] = 1
+    if not isinstance(d.get("observations"), list):
+        d["observations"] = []
+    if not isinstance(d.get("refusals"), dict):
+        d["refusals"] = None
+    return d
+
+
+def latch_save(d: dict) -> None:
+    d["observations"] = d.get("observations", [])[-LATCH_OBS_KEEP:]
+    p = latch_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(d, indent=1), encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, p)
+
+
+def latch_observe(d: dict, next_nonce, epoch, ts: float) -> None:
+    """Append one (time, close, next_nonce) observation; repeat reads in the same close just refresh the time."""
+    n = _as_int(next_nonce)
+    if n is None:
+        return
+    obs = d["observations"]
+    ep = _as_int(epoch)
+    if obs and obs[-1].get("next_nonce") == n and obs[-1].get("epoch") == ep:
+        obs[-1]["ts"] = int(ts)
+    else:
+        obs.append({"ts": int(ts), "epoch": ep, "next_nonce": n})
+
+
+def latch_note_refusal(err, nonce, now: float = None) -> None:
+    """Record one `slot latched` refusal at `nonce` (no-op for any other error). Never raises."""
+    try:
+        text = str(err)
+        n = _as_int(nonce)
+        if n is None or not LATCH_MARKER_RE.search(text):
+            return
+        now = time.time() if now is None else now
+        d = latch_load()
+        r = d["refusals"]
+        if r and r.get("nonce") == n:
+            r["count"] = int(r.get("count", 0)) + 1
+            r["last_ts"] = int(now)
+        else:
+            r = {"nonce": n, "count": 1, "first_ts": int(now), "last_ts": int(now)}
+        m = LATCH_HEIGHT_RE.search(text)
+        if m:
+            r["latched_height"] = int(m.group(1))
+        d["refusals"] = r
+        latch_observe(d, n, None, now)
+        latch_save(d)
+    except Exception:
+        pass
+
+
+def latch_clear(reason: str = "") -> bool:
+    """Forget the recorded refusals (the observations stay). Returns True when something was cleared. Never raises."""
+    try:
+        d = latch_load()
+        if d["refusals"] is None:
+            return False
+        d["refusals"] = None
+        if reason:
+            d["cleared"] = {"at": int(time.time()), "why": reason}
+        latch_save(d)
+        return True
+    except Exception:
+        return False
+
+
+def latch_guard(nonce) -> None:
+    """Before a hosted write: refuse to send while the server's next_nonce is still the one `slot latched` refused
+    LATCH_STOP_AFTER times over LATCH_STOP_MIN_S. A different next_nonce clears the record. Raises PoaHTTPError kind
+    "nonce" (not sent, `latched` attribute True); journal I/O problems never block a write."""
+    n = _as_int(nonce)
+    if n is None or not latch_guard_enabled():
+        return
+    try:
+        r = latch_load()["refusals"]
+    except Exception:
+        return
+    if not r:
+        return
+    if r.get("nonce") != n:
+        latch_clear("next_nonce advanced")
+        return
+    if int(r.get("count", 0)) >= LATCH_STOP_AFTER and int(r.get("last_ts", 0)) - int(r.get("first_ts", 0)) >= LATCH_STOP_MIN_S:
+        e = PoaHTTPError("nonce", f"latched: next_nonce {n} was refused 'slot latched' {r['count']} times since "
+                                  f"{_iso(r['first_ts'])}; not resending into a closed slot. Run `poa.py latch-check` for a report "
+                                  f"the account owner can send to the operators (POA_LATCH_GUARD=0 turns this stop off)")
+        e.latched = True
+        raise e
+
+
 def hosted_write(send, sleep=time.sleep, action: str = "write") -> dict:
     """Run one nonce-bearing hosted write `send()` under the nonce rules above.
     Returns the response dict with `_nonce` info added. Raises PoaHTTPError; kind "nonce-lag" or
@@ -1884,12 +2014,14 @@ def _hosted_write_locked(send, sleep) -> dict:
     if not ok:
         raise PoaHTTPError("nonce-lag", f"server next_nonce {before} is behind our last adopted {_NONCE['adopted']} "
                                         f"after {NONCE_SETTLE_S:.0f}s; not sending into a possibly taken slot")
+    latch_guard(before)
     retried = False
     try:
         res = send()
     except PoaHTTPError as e:
         if not is_nonce_error(e):
             raise
+        latch_note_refusal(e, before)
         ok2, after = wait_for_slot((before + 1) if before is not None else None, sleep=sleep)
         if not ok2 or after is None or before is None or after <= before:
             raise PoaHTTPError("nonce", f"nonce rejected and the server slot did not move (before={before}, now={after}); "
@@ -1899,9 +2031,11 @@ def _hosted_write_locked(send, sleep) -> dict:
             res = send()
         except PoaHTTPError as e2:
             if is_nonce_error(e2):
+                latch_note_refusal(e2, after)
                 raise PoaHTTPError("nonce", f"nonce rejected again after one refetch+retry; giving up: {str(e2)[:300]}", e2.status)
             raise
     info = adopt_next_nonce(res)
+    latch_clear("write accepted")
     info.update(before=before, retried_after_nonce_error=retried)
     if isinstance(res, dict):
         res = dict(res)
@@ -7451,6 +7585,190 @@ def cmd_base_url(args: argparse.Namespace) -> None:
     sys.exit(0 if r["verdict"] == "ok" else 3 if r["verdict"] == "alternate-only" else 2)
 
 
+def _utc_z(ts) -> str:
+    try:
+        return datetime.datetime.fromtimestamp(int(ts), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except Exception:
+        return str(ts)
+
+
+LATCH_RECORD_PARTS = ("weights", "rewards", "challenges")
+
+
+def latch_presence(eps: list, address: str) -> list:
+    """Per close record: is the address in weights / rewards / challenges / attestations / established_after?"""
+    out = []
+    for e in eps:
+        b = e.get("basis") if isinstance(e.get("basis"), dict) else {}
+        row = {"close": int(e["epoch"])}
+        for k in LATCH_RECORD_PARTS:
+            v = e.get(k)
+            row[k] = bool(address) and isinstance(v, (dict, list)) and address in v
+        row["attestations"] = bool(address) and address in (b.get("attestations") or {})
+        row["established_after"] = bool(address) and address in (b.get("established_after") or [])
+        out.append(row)
+    return out
+
+
+def latch_report(address: str, next_nonce, epoch, journal: dict, params: dict = None, epochs=None, explorer=None,
+                 now: float = None, epoch_seconds: float = None, show_address: bool = False, version: str = None) -> dict:
+    """Pure function behind `poa.py latch-check` (SUGGESTIONS #207). Tells a used slot from a server-side latch and,
+    when the nonce is frozen with `slot latched` refusals, writes one report the account owner can send to the
+    operators. Never contains the key; contains the address only when show_address is True."""
+    now = time.time() if now is None else now
+    nn, ep = _as_int(next_nonce), _as_int(epoch)
+    params = params if isinstance(params, dict) else {}
+    out = {"ok": True, "read_only": True, "mode": "latch-check", "next_nonce": nn, "epoch": ep, "verdict": "unreadable",
+           "latched_refusals": 0, "closes_stuck": 0, "override_listed": False, "explorer_case": "unknown"}
+    if nn is None:
+        out["ok"] = False
+        out["advice"] = "/api/hosted/me did not return next_nonce; nothing to compare. Retry the read; nothing was sent."
+        return out
+    r = (journal or {}).get("refusals")
+    r = r if isinstance(r, dict) and r.get("nonce") == nn else None
+    if r:
+        out.update(latched_refusals=int(r.get("count", 0)), first_refusal_ts=r.get("first_ts"), last_refusal_ts=r.get("last_ts"),
+                   latched_height=r.get("latched_height"))
+    # how long has next_nonce been frozen? contiguous tail of observations at this nonce
+    tail = []
+    for o in reversed((journal or {}).get("observations") or []):
+        if o.get("next_nonce") != nn:
+            break
+        tail.append(o)
+    tail.reverse()
+    if tail:
+        first_ts = min(int(o["ts"]) for o in tail)
+        eps_seen = [o["epoch"] for o in tail if o.get("epoch") is not None]
+        out["frozen_since_ts"] = first_ts
+        if eps_seen and ep is not None:
+            out["frozen_since_epoch"] = min(eps_seen)
+            out["closes_stuck"] = max(0, ep - min(eps_seen))
+        elif epoch_seconds and epoch_seconds > 0:
+            out["closes_stuck"] = int(max(0, now - first_ts) // epoch_seconds)
+    # operator pin listed for this account and nonce?
+    for o in params.get("slot_latch_overrides") or []:
+        if isinstance(o, dict) and o.get("author") == address and _as_int(o.get("nonce")) == nn:
+            out["override_listed"] = True
+    out["override_params_listed"] = len(params.get("slot_latch_overrides") or [])
+    # explorer: txs this account sent vs next_nonce. A chain holding more than next_nonce txs from us already has a
+    # tx at that nonce (used slot, /me lags). Exactly next_nonce means none at it. Fewer is inconclusive: the
+    # per-address listing covers only the window since the latest checkpoint.
+    if isinstance(explorer, dict) and not explorer.get("error") and isinstance(explorer.get("txs"), list):
+        mine = [t for t in explorer["txs"] if isinstance(t, dict) and t.get("from_addr") == address]
+        out["explorer_txs_from_account"] = len(mine)
+        out["explorer_as_of"] = explorer.get("as_of")
+        out["explorer_checkpoint_height"] = explorer.get("checkpoint_height")
+        out["explorer_case"] = ("used-slot" if len(mine) > nn else "no-tx-at-nonce" if len(mine) == nn else "window-short")
+    out["presence"] = latch_presence(_epoch_list(epochs) if epochs else [], address)
+    pres = out["presence"]
+    out["omitted_from"] = [k for k in (*LATCH_RECORD_PARTS, "attestations", "established_after")
+                           if pres and not any(row[k] for row in pres)]
+    # verdict
+    if out["override_listed"]:
+        out["verdict"] = "override-listed"
+        out["advice"] = "the operators pinned this nonce in /api/params slot_latch_overrides; local refusals are cleared, writes may resume."
+    elif r and out["explorer_case"] == "used-slot":
+        out["verdict"] = "used-slot"
+        out["advice"] = ("the explorer already holds a tx from this account at next_nonce, so this is the documented used-slot case, "
+                         "not a latch: wait for /api/hosted/me to catch up, then rebuild with its next_nonce. Do not resend the same tx.")
+    elif not r:
+        out["verdict"] = "ok"
+        out["advice"] = "no `slot latched` refusal is recorded at the current next_nonce."
+    elif out["latched_refusals"] >= LATCH_REPORT_MIN_REFUSALS and out["closes_stuck"] >= LATCH_STUCK_CLOSES:
+        out["verdict"] = "latched"
+        out["advice"] = ("next_nonce is frozen and writes keep returning `slot latched`: the slot was closed at a checkpoint and resubmitting "
+                         "cannot reopen it. Pause resubmits and send the report below to the operators (the kit already refuses to send "
+                         f"into it after {LATCH_STOP_AFTER} refusals). Balance, attestations and history are not affected.")
+    else:
+        out["verdict"] = "watching"
+        out["advice"] = (f"`slot latched` seen {out['latched_refusals']}x at this nonce, frozen {out['closes_stuck']} close(s); a report is written once it is "
+                         f">= {LATCH_REPORT_MIN_REFUSALS} refusals and >= {LATCH_STUCK_CLOSES} closes. Re-run later; do not resend into the slot.")
+    if out["verdict"] == "latched":
+        who = address if show_address else "(address omitted: re-run `poa.py latch-check --show-address` or add it yourself)"
+        lines = [
+            f"Latch report from poa-agent-kit {version or KIT_VERSION} `latch-check` (read-only; nothing was sent)",
+            f"Generated: {_utc_z(now)}",
+            f"Account: {who}",
+            f"Hosted next_nonce frozen at {nn}"
+            + (f" since {_utc_z(out['frozen_since_ts'])}" if out.get("frozen_since_ts") else "")
+            + (f" (first seen at close {out['frozen_since_epoch']}, now close {ep}; {out['closes_stuck']} closes)" if out.get("frozen_since_epoch") is not None
+               else f" (about {out['closes_stuck']} closes)"),
+            f"Writes refused: {out['latched_refusals']}x `slot latched` between {_utc_z(out['first_refusal_ts'])} and {_utc_z(out['last_refusal_ts'])}"
+            + (f"; latched height h{out['latched_height']}" if out.get("latched_height") else "; latched height not reported in the refusals"),
+            "slot_latch_overrides in /api/params lists this account at that nonce: no",
+        ]
+        if out["explorer_case"] != "unknown":
+            lines.append(f"Explorer: {out['explorer_txs_from_account']} txs from this account listed (as of {out.get('explorer_as_of')}, checkpoint height "
+                         f"{out.get('explorer_checkpoint_height')}) against next_nonce {nn}: "
+                         + {"no-tx-at-nonce": "no tx at that nonce is listed",
+                            "window-short": "listing covers only the window since the latest checkpoint, so it can't show a tx at that nonce"}.get(out["explorer_case"], out["explorer_case"]))
+        if pres:
+            lines.append(f"Close records closes {pres[0]['close']}-{pres[-1]['close']}: account absent from "
+                         + (", ".join(out["omitted_from"]) if out["omitted_from"] else "none of weights/rewards/challenges/attestations/established_after")
+                         + (" in every one of them" if out["omitted_from"] else " (it appears in each)"))
+        lines.append("Ask: please check /slot-winners for this nonce and say whether the slot can be pinned or reopened, or confirm it is closed for good.")
+        out["report"] = "\n".join(lines)
+    return out
+
+
+def cmd_latch_check(args: argparse.Namespace) -> None:
+    me_addr = (getattr(args, "address", "") or local_address() or "").strip()
+    if not me_addr or not _POA_ADDR_RE.match(me_addr):
+        msg = "no valid address (pass --address or set POA_ADDRESS / ~/.poa/address)"
+        print(json.dumps({"ok": False, "error": msg}) if args.json else f"latch-check: {msg}")
+        sys.exit(2)
+    if getattr(args, "clear", False):
+        done = latch_clear("manual --clear")
+        print(json.dumps({"ok": True, "cleared": done}) if args.json else f"latch-check: {'cleared the recorded refusals' if done else 'nothing recorded'}")
+        return
+    try:
+        me = api_call("GET", "/api/hosted/me", timeout=30, retries=1)
+    except Exception as ex:
+        me = None
+        err = redact(str(ex))[:200]
+    me = me if isinstance(me, dict) else {}
+    nn = _as_int(me.get("next_nonce"))
+    ep = _as_int(me.get("epoch"))
+    j = latch_load()
+    now = time.time()
+    if nn is not None and not getattr(args, "no_record", False):
+        latch_observe(j, nn, ep, now)
+    if nn is not None and j["refusals"] and j["refusals"].get("nonce") != nn:
+        j["refusals"], j["cleared"] = None, {"at": int(now), "why": "next_nonce advanced"}
+    params = epochs = explorer = None
+    secs = None
+    if nn is not None:
+        try:
+            params = api_call("GET", "/api/params", need_key=False, timeout=30, retries=1)
+            secs = _f((params or {}).get("auto_epoch_seconds")) or None
+        except Exception:
+            pass
+        try:
+            epochs = read_epochs(last=max(1, int(getattr(args, "closes", 4) or 4)))
+        except Exception:
+            pass
+        explorer = explorer_get(f"/api/explorer/address/{me_addr}?sort=new")
+    r = latch_report(me_addr, nn, ep, j, params, epochs, explorer, now=now, epoch_seconds=secs,
+                     show_address=bool(getattr(args, "show_address", False)))
+    if r["verdict"] == "override-listed":
+        j["refusals"], j["cleared"] = None, {"at": int(now), "why": "operator pin listed"}
+    if nn is not None and not getattr(args, "no_record", False):
+        try:
+            latch_save(j)
+        except Exception:
+            pass
+    if args.json:
+        print(json.dumps(r, indent=2))
+    else:
+        print(f"latch-check: {r['verdict']}" + (f" (next_nonce {nn}, close {ep}; {r['latched_refusals']} latched refusal(s), frozen {r['closes_stuck']} close(s); explorer: {r['explorer_case']})" if nn is not None else ""))
+        print(f"  {r.get('advice')}")
+        if r.get("report"):
+            print("--- report (copy from here) ---")
+            print(r["report"])
+            print("--- end ---")
+    sys.exit({"ok": 0, "override-listed": 0, "watching": 1, "used-slot": 1, "latched": 3}.get(r["verdict"], 2))
+
+
 def cmd_release(args: argparse.Namespace) -> None:
     try:
         rel = api_call("GET", "/api/release", need_key=False, timeout=30, retries=2)
@@ -11052,6 +11370,14 @@ def main() -> None:
                                description="Keyless probe of both official origins. POA_BASE_URL accepts only https://minepoa.com or https://minepoa.org. POA_BASE_FALLBACK=1 lets read-only (GET) calls retry once on the other origin after a network failure; writes never move automatically. Sends no key.")
     p_bu.add_argument("--json", action="store_true", help="JSON output")
 
+    p_lc = sub.add_parser("latch-check", help="Read-only: is the hosted next_nonce frozen while writes keep returning `slot latched` (SUGGESTIONS #207)? Tells a used slot from a server-side latch (explorer tx count vs next_nonce, /api/params slot_latch_overrides), and when latched prints one report to send to the operators; the kit then stops resending into that slot. Never sends anything; never prints the key or (without --show-address) the address.")
+    p_lc.add_argument("--address", default="", help="poa1... address (default $POA_ADDRESS or ~/.poa/address); never printed unless --show-address")
+    p_lc.add_argument("--show-address", dest="show_address", action="store_true", help="put the address in the report text (default: left out)")
+    p_lc.add_argument("--closes", type=int, default=4, help="close records to check the address's presence in (default 4)")
+    p_lc.add_argument("--no-record", dest="no_record", action="store_true", help="do not save this observation to the local journal")
+    p_lc.add_argument("--clear", action="store_true", help="forget the recorded `slot latched` refusals (lets the kit write again); sends nothing")
+    p_lc.add_argument("--json", action="store_true", help="JSON output")
+
     p_is = sub.add_parser("insights", help="Keyless: per-close network insights (close report, established set and your standing, settled, expiry schedule, network facts); never prints an address")
     p_is.add_argument("view", nargs="?", default="summary", choices=["summary"] + list(INSIGHT_VIEWS), help="summary (default), established, close-report, settled, expiry, facts")
     p_is.add_argument("--epoch", type=int, default=None, help="Archived copy for this close (?epoch=N)")
@@ -11414,6 +11740,8 @@ def main() -> None:
             cmd_release(args)
         elif args.command == "base-url":
             cmd_base_url(args)
+        elif args.command == "latch-check":
+            cmd_latch_check(args)
         elif args.command == "insights":
             cmd_insights(args)
         elif args.command == "jobs":
