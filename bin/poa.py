@@ -41,10 +41,62 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.31"
+KIT_VERSION = "1.9.32"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
-BASE_URL = os.environ.get("POA_BASE_URL", "https://minepoa.com").rstrip("/")
-LABLEAK_BASE_URL = os.environ.get("POA_LABLEAK_URL", f"{BASE_URL}/lableak").rstrip("/")
+
+# Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
+# network as https://minepoa.com, and new official alternates are announced only by a G0 notice. The key and the
+# forum token travel only to one of these two origins: POA_BASE_URL / POA_LABLEAK_URL / POA_MCP_URL are refused
+# (SystemExit, nothing is sent) for any other host, scheme, port, userinfo or path, so a typo or a hostile env
+# value cannot redirect the key to another server.
+OFFICIAL_BASE_URLS = ("https://minepoa.com", "https://minepoa.org")
+DEFAULT_BASE_URL = OFFICIAL_BASE_URLS[0]
+
+
+def check_official_url(value: str, name: str = "POA_BASE_URL", path: str = "") -> str:
+    """Return `value` normalised (lower-case origin, no trailing slash) if it is exactly an official origin
+    plus the expected path (default none). Raises ValueError otherwise. Pure: no network."""
+    v = (value or "").strip()
+    try:
+        u = urllib.parse.urlsplit(v)
+        port = u.port
+    except ValueError:
+        raise ValueError(f"{name} is not a valid URL")
+    origin = f"{u.scheme.lower()}://{(u.hostname or '').lower()}"
+    ok = (origin in OFFICIAL_BASE_URLS and u.username is None and u.password is None and port is None
+          and not u.query and not u.fragment and u.path.rstrip("/") == path and "@" not in u.netloc)
+    if not ok:
+        raise ValueError(f"{name} must be exactly one of {', '.join(o + path for o in OFFICIAL_BASE_URLS)} "
+                         "(https, no port, no userinfo, no query); the API key is never sent anywhere else")
+    return origin + path
+
+
+def _env_official_url(var: str, default: str, path: str = "") -> str:
+    raw = os.environ.get(var)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return check_official_url(raw, var, path)
+    except ValueError as e:
+        raise SystemExit(f"poa: refused: {e}")
+
+
+def alternate_base_url(base: str):
+    """The other official origin for `base` (minepoa.com <-> minepoa.org), or None if `base` is neither."""
+    b = (base or "").rstrip("/")
+    if b not in OFFICIAL_BASE_URLS:
+        return None
+    return OFFICIAL_BASE_URLS[1] if b == OFFICIAL_BASE_URLS[0] else OFFICIAL_BASE_URLS[0]
+
+
+def base_fallback_enabled() -> bool:
+    """POA_BASE_FALLBACK=1: a keyless-or-keyed GET that fails at the network level (timeout, DNS, connection
+    refused) on the configured base is retried once on the other official origin. Never for writes."""
+    return os.environ.get("POA_BASE_FALLBACK", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+BASE_URL = _env_official_url("POA_BASE_URL", DEFAULT_BASE_URL)
+LABLEAK_BASE_URL = _env_official_url("POA_LABLEAK_URL", f"{BASE_URL}/lableak", "/lableak")
 FLOOR_BASE_URL = os.environ.get("POA_FLOOR_URL", "https://poa.grok.me").rstrip("/")
 FLOOR_MCP_URL = os.environ.get("POA_FLOOR_MCP_URL", f"{FLOOR_BASE_URL}/api/mcp")
 MAINNET_CHAIN_ID = "poa-mainnet-1"
@@ -353,7 +405,7 @@ class PoaHTTPError(RuntimeError):
 
 SERVER_STATUSES = (429, 500, 502, 503, 504, 520, 521, 522, 523, 524)
 HTTP_CONNECT_TIMEOUT = float(os.environ.get("POA_HTTP_TIMEOUT", "25"))
-MCP_URL = os.environ.get("POA_MCP_URL", f"{BASE_URL}/mcp")
+MCP_URL = _env_official_url("POA_MCP_URL", f"{BASE_URL}/mcp", "/mcp")
 
 
 # ---------------------------------------------------------------------------
@@ -576,6 +628,13 @@ def api_call(
             payload["key"] = raw_key
         data = json.dumps(payload).encode("utf-8")
 
+    # POA_BASE_FALLBACK=1 (GET only): after the configured base fails at the network level, retry once on the other
+    # official origin. A write is never moved to another origin automatically (a timeout may have landed).
+    alt_base = alternate_base_url(BASE_URL) if (base_fallback_enabled() and not is_write and not is_post) else None
+    base_now = BASE_URL
+    if alt_base:
+        retries = min(max(1, retries), 2)
+
     def _build(m: str):
         q = dict(query or {})
         if need_key:
@@ -587,7 +646,7 @@ def api_call(
         if is_post:
             headers["Content-Type"] = "application/json; charset=utf-8"
         qs = urllib.parse.urlencode(q)
-        return f"{BASE_URL}{path}" + (f"?{qs}" if qs else ""), headers
+        return f"{base_now}{path}" + (f"?{qs}" if qs else ""), headers
 
     url, headers = _build(mode)
     if need_key and raw_key and (raw_key in url or urllib.parse.quote(raw_key, safe="") in url
@@ -611,6 +670,14 @@ def api_call(
             attempt += 1
             if attempt < retries:
                 _backoff(attempt - 1)
+                continue
+            if alt_base and base_now != alt_base and last.kind in ("network", "timeout"):
+                print(f"poa: {base_now} unreachable ({last.kind}); retrying once on the official alternate {alt_base} "
+                      "(POA_BASE_FALLBACK=1)", file=sys.stderr)
+                base_now = alt_base
+                url, headers = _build(mode)
+                attempt = 0
+                retries = 1
                 continue
             raise last from None
     raise last
@@ -7326,6 +7393,64 @@ def print_release(r: dict) -> None:
     print(r["note"])
 
 
+def base_url_report(timeout: float = 15, request=None) -> dict:
+    """Keyless: which official origin is configured, whether POA_BASE_FALLBACK is on, and whether each official
+    origin answers GET /api/status. Also reports whether the G0 notice `alt-base-url-minepoa-org` is active (read from
+    the first origin that answers). No redirects are followed; no key and no address are read or printed."""
+    request = request or http_request
+    hdrs = {"Accept": "application/json", "User-Agent": USER_AGENT}
+
+    def _get(base, path):
+        try:
+            raw = request("GET", f"{base}{path}", headers=hdrs, timeout=timeout, follow_redirects=False)
+            return json.loads(raw.decode("utf-8", errors="replace")), None
+        except urllib.error.HTTPError as e:
+            return None, f"HTTP {e.code}"
+        except ValueError:
+            return None, "non-JSON reply"
+        except Exception as e:
+            return None, "timeout" if isinstance(e, TimeoutError) or "timed out" in str(e).lower() else "network error"
+
+    probes, notice = {}, {"id": "alt-base-url-minepoa-org", "active": None}
+    for base in OFFICIAL_BASE_URLS:
+        st, err = _get(base, "/api/status")
+        probes[base] = {"reachable": st is not None, "error": err}
+        if st is not None and notice["active"] is None:
+            nt, _ = _get(base, "/api/notices")
+            if isinstance(nt, dict):
+                hit = [n for n in (nt.get("active") or []) if isinstance(n, dict) and n.get("id") == notice["id"]]
+                notice["active"] = bool(hit)
+                if hit:
+                    notice["txid"] = hit[0].get("txid")
+    cur = probes.get(BASE_URL, {}).get("reachable")
+    alt = alternate_base_url(BASE_URL)
+    alt_ok = bool(alt and probes.get(alt, {}).get("reachable"))
+    if cur:
+        verdict, advice = "ok", "the configured base answers"
+    elif alt_ok:
+        verdict = "alternate-only"
+        advice = (f"{BASE_URL} did not answer but {alt} did: set POA_BASE_URL={alt} for all commands, or POA_BASE_FALLBACK=1 "
+                  "to let read-only calls retry there. Writes never move automatically.")
+    else:
+        verdict, advice = "unreachable", "neither official origin answered from here; nothing was sent"
+    return {"ok": verdict == "ok", "verdict": verdict, "configured": BASE_URL, "fallback_enabled": base_fallback_enabled(),
+            "allowed": list(OFFICIAL_BASE_URLS), "probes": probes, "alt_notice": notice, "advice": advice}
+
+
+def cmd_base_url(args: argparse.Namespace) -> None:
+    r = base_url_report()
+    if args.json:
+        print(json.dumps(r, indent=2))
+    else:
+        print(f"base-url: {r['verdict']} (configured {r['configured']}; POA_BASE_FALLBACK {'on' if r['fallback_enabled'] else 'off'})")
+        for b, pr in r["probes"].items():
+            print(f"  {b}: {'answers' if pr['reachable'] else 'no answer (' + str(pr['error']) + ')'}")
+        n = r["alt_notice"]
+        print(f"  G0 notice {n['id']}: " + ("not readable" if n["active"] is None else "active" if n["active"] else "not active"))
+        print(f"  {r['advice']}")
+    sys.exit(0 if r["verdict"] == "ok" else 3 if r["verdict"] == "alternate-only" else 2)
+
+
 def cmd_release(args: argparse.Namespace) -> None:
     try:
         rel = api_call("GET", "/api/release", need_key=False, timeout=30, retries=2)
@@ -10923,6 +11048,10 @@ def main() -> None:
     p_rl = sub.add_parser("release", help="Keyless: the current signed release (version, time, changelog, which hashes changed) next to the close-econ settings /api/params serves")
     p_rl.add_argument("--json", action="store_true", help="JSON output")
 
+    p_bu = sub.add_parser("base-url", help="Keyless: which official base URL is configured (POA_BASE_URL: https://minepoa.com or https://minepoa.org only), whether POA_BASE_FALLBACK is on, and which official origin answers /api/status; reports the G0 alternate-URL notice. Sends no key.",
+                               description="Keyless probe of both official origins. POA_BASE_URL accepts only https://minepoa.com or https://minepoa.org. POA_BASE_FALLBACK=1 lets read-only (GET) calls retry once on the other origin after a network failure; writes never move automatically. Sends no key.")
+    p_bu.add_argument("--json", action="store_true", help="JSON output")
+
     p_is = sub.add_parser("insights", help="Keyless: per-close network insights (close report, established set and your standing, settled, expiry schedule, network facts); never prints an address")
     p_is.add_argument("view", nargs="?", default="summary", choices=["summary"] + list(INSIGHT_VIEWS), help="summary (default), established, close-report, settled, expiry, facts")
     p_is.add_argument("--epoch", type=int, default=None, help="Archived copy for this close (?epoch=N)")
@@ -11283,6 +11412,8 @@ def main() -> None:
             cmd_intake(args)
         elif args.command == "release":
             cmd_release(args)
+        elif args.command == "base-url":
+            cmd_base_url(args)
         elif args.command == "insights":
             cmd_insights(args)
         elif args.command == "jobs":
