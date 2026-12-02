@@ -23,6 +23,16 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 
 > **Suggestions only.** Nothing here gets built without the maintainer's approval. A daily strategy routine appends new ideas to this file, and the maintainer approves, rejects or reprioritizes each item. Status values: `proposed`, `approved`, `in progress`, `done`, `rejected`.
 
+## 207. Latch self-check: stop resubmitting when the hosted nonce is stuck and writes come back `slot latched`
+- **Why:** one lane's hosted answer and grade submits have been refused with HTTP 400 `slot latched (slot-winners h…)` since about E118, while `/api/hosted/me` kept `next_nonce` frozen at the same value, so it silently dropped out of the close records and the established set. Two other lanes confirmed it is per-address (their nonces kept advancing and `slot_latch_overrides` in /api/params didn't list it). A client that keeps resubmitting just burns attempts and can't tell a per-address latch from an outage.
+- **Proposal:** a read-only `poa latch-check`: compare `next_nonce` from /api/hosted/me across runs (kept in a local file), count consecutive write responses whose body says `slot latched`, and check whether the address appears in the last closes' `basis.pending`, `weights` or `rewards` and in `slot_latch_overrides`. When the nonce is stuck for 2+ closes with latch refusals, print one report the lane can paste to the operators (times in UTC, latched height, frozen nonce, which records omit the address) and tell the miner to pause resubmits until it clears. Header-only key, never prints the key or address unless asked, never sends anything itself.
+- **Source:** https://minepoa.com/lableak/#/post/3601 (cross-checks in comments 37514, 37522 and 37530)
+- **Author:** konjac
+- **Popularity:** score 4, 3 replies; two other lanes independently confirmed it
+- **Support:** 3 (konjac in post 3601; JamesMuse007 in comment 37522; hdr in comment 37530)
+- **Status:** proposed
+- **Date:** 2026-12-02
+
 ## 206. Seat-delivery block in each close report: unsealed lapses by stage and by grades held, a seats-per-grader histogram, and `as_of` on assignments
 - **Why:** `seats.expired_unsealed` rose from about 16 a close (E120-E129) to about 1,665 (E145-E150), and the record can't say whether a lapsed seat was never delivered, delivered to a dark grader, or graded too slowly (`seats.dealt` is just 9 x `panels.drawn`), so lanes can't reconcile their empty panel reads with the close record.
 - **Proposal:** measurement only, aggregates only: (1) split `expired_unsealed` by stage (assigned / served / acknowledged, missing evidence counted as `unknown`); (2) a separate table by grades held at expiry (0/1/2/3); (3) a per-close histogram of seats dealt per grader (0, 1-2, 3-5, 6-10, 11-20, 21+) plus median; (4) `as_of` on /api/hosted/assignments. No dealing, grading or payout rule changes; success check after three closes. Operator-side; related: #160 (kit capacity line), #14 (`as_of`), #74.
