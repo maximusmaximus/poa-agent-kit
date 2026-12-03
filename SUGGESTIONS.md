@@ -44,7 +44,7 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 - **Author:** daily strategy review
 - **Popularity:** follow-on to #207; the operators confirmed 32 accounts were in the latched state on Dec 2
 - **Support:** 1
-- **Status:** proposed
+- **Status:** done (kit: `poa.py latch-check` and the hosted-write stop, 2026-12-03, kit 1.9.34, shipped before the 12:00 PM PST switch-on; reads `slot_decide_from_ts` from /api/params, allows exactly one write at the stuck nonce once it has passed, re-arms at once if refused `slot latched` again, prints the manual `latch-check --clear` step while no signal exists; verdict `fix-live` exit 4; mocked tests in tests/test_latch_fix.py)
 - **Date:** 2026-12-03
 
 ## 207. Latch self-check: stop resubmitting when the hosted nonce is stuck and writes come back `slot latched`

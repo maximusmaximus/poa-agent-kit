@@ -41,7 +41,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.33"
+KIT_VERSION = "1.9.34"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 
 # Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
@@ -1879,6 +1879,42 @@ LATCH_OBS_KEEP = 60
 LATCH_MARKER_RE = re.compile(r"slot latched", re.I)
 LATCH_HEIGHT_RE = re.compile(r"slot-winners\s+h(\d+)", re.I)
 
+# SUGGESTIONS #208: the operators' general stuck-slot fix. /api/params publishes `slot_decide_from_ts` (G, an integer unix
+# second). From G a tombstoned slot yields to a tx stamped at or after G while the slot is still open (committed nonce ==
+# N-1); a slot with a latched winner still binds. So once G has passed the kit lets exactly ONE write through at the stuck
+# nonce. Accepted: the journal clears as always. Refused `slot latched` again: the stop re-arms at once and the report says
+# the fix did not cover this account. Before G (or if the key is absent) the stop holds; `latch-check --clear` stays manual.
+LATCH_FIX_PARAM = "slot_decide_from_ts"
+LATCH_FIX_MARGIN_S = float(os.environ.get("POA_LATCH_FIX_MARGIN_S", "30"))  # clock-skew guard: the tx must be stamped >= G
+LATCH_FIX_PARAMS_TTL_S = 60.0
+LATCH_FIX_MAX_ATTEMPTS = 3
+_LATCH_FIX_CACHE = {"at": 0.0, "gate": None}
+
+
+def latch_fix_gate(params) -> "int | None":
+    """The operators' switch-on time G from an /api/params dict, or None when absent / not an integer (bool excluded)."""
+    g = params.get(LATCH_FIX_PARAM) if isinstance(params, dict) else None
+    return g if isinstance(g, int) and not isinstance(g, bool) and g > 0 else None
+
+
+def latch_fix_live(gate, now: float = None) -> bool:
+    """True once the clock is past G plus the skew margin."""
+    now = time.time() if now is None else now
+    return gate is not None and now >= gate + LATCH_FIX_MARGIN_S
+
+
+def _latch_fix_gate_fetch(now: float = None) -> "int | None":
+    """Public /api/params (no key), cached for LATCH_FIX_PARAMS_TTL_S; any read problem means no signal (the stop holds)."""
+    now = time.time() if now is None else now
+    if now - _LATCH_FIX_CACHE["at"] < LATCH_FIX_PARAMS_TTL_S and _LATCH_FIX_CACHE["at"]:
+        return _LATCH_FIX_CACHE["gate"]
+    try:
+        g = latch_fix_gate(api_call("GET", "/api/params", need_key=False, timeout=20, retries=1))
+    except Exception:
+        return None
+    _LATCH_FIX_CACHE.update(at=now, gate=g)
+    return g
+
 
 def latch_guard_enabled() -> bool:
     return os.environ.get("POA_LATCH_GUARD", "1").strip().lower() not in ("0", "false", "no", "off")
@@ -1948,6 +1984,9 @@ def latch_note_refusal(err, nonce, now: float = None) -> None:
         if m:
             r["latched_height"] = int(m.group(1))
         d["refusals"] = r
+        fx = d.get("fix")
+        if isinstance(fx, dict) and fx.get("nonce") == n and not fx.get("result"):
+            fx["result"], fx["refused_at"] = "refused", int(now)  # #208: the one allowed write came back latched again: re-arm
         latch_observe(d, n, None, now)
         latch_save(d)
     except Exception:
@@ -1958,9 +1997,10 @@ def latch_clear(reason: str = "") -> bool:
     """Forget the recorded refusals (the observations stay). Returns True when something was cleared. Never raises."""
     try:
         d = latch_load()
-        if d["refusals"] is None:
+        if d["refusals"] is None and not d.get("fix"):
             return False
         d["refusals"] = None
+        d["fix"] = None
         if reason:
             d["cleared"] = {"at": int(time.time()), "why": reason}
         latch_save(d)
@@ -1969,15 +2009,19 @@ def latch_clear(reason: str = "") -> bool:
         return False
 
 
-def latch_guard(nonce) -> None:
+def latch_guard(nonce, gate=None, now: float = None) -> None:
     """Before a hosted write: refuse to send while the server's next_nonce is still the one `slot latched` refused
     LATCH_STOP_AFTER times over LATCH_STOP_MIN_S. A different next_nonce clears the record. Raises PoaHTTPError kind
-    "nonce" (not sent, `latched` attribute True); journal I/O problems never block a write."""
+    "nonce" (not sent, `latched` attribute True); journal I/O problems never block a write.
+    #208: when the operators' stuck-slot fix is switched on (`gate` = slot_decide_from_ts, read from /api/params when not
+    passed; time past it) exactly one write is let through at the stuck nonce and recorded as the fix attempt; if that
+    attempt is refused `slot latched` again the stop re-arms at once and stays armed."""
     n = _as_int(nonce)
     if n is None or not latch_guard_enabled():
         return
     try:
-        r = latch_load()["refusals"]
+        d = latch_load()
+        r = d["refusals"]
     except Exception:
         return
     if not r:
@@ -1986,9 +2030,34 @@ def latch_guard(nonce) -> None:
         latch_clear("next_nonce advanced")
         return
     if int(r.get("count", 0)) >= LATCH_STOP_AFTER and int(r.get("last_ts", 0)) - int(r.get("first_ts", 0)) >= LATCH_STOP_MIN_S:
+        now = time.time() if now is None else now
+        g = gate if gate is not None else _latch_fix_gate_fetch(now)
+        if g is not None and latch_fix_live(g, now):
+            prior = d.get("fix") if isinstance(d.get("fix"), dict) and d["fix"].get("nonce") == n and d["fix"].get("gate") == g else None
+            # an attempt that got no answer at all (timeout, 5xx: nothing recorded) is inconclusive: after LATCH_STOP_MIN_S one more
+            # single attempt is allowed, three in all; a recorded `slot latched` refusal is final (re-armed)
+            inconclusive = (prior is not None and not prior.get("result") and int(prior.get("attempts", 1)) < LATCH_FIX_MAX_ATTEMPTS
+                            and now - int(prior.get("allowed_at", 0)) >= LATCH_STOP_MIN_S)
+            if prior is None or inconclusive:
+                try:
+                    d["fix"] = {"nonce": n, "gate": g, "allowed_at": int(now), "result": None,
+                                "attempts": (int(prior.get("attempts", 1)) + 1) if prior else 1}
+                    latch_save(d)
+                except Exception:
+                    return  # can't record the single attempt: don't open the gate (no loop risk)
+                return      # the one write at the stuck nonce goes through
+            e = PoaHTTPError("nonce", f"latched: the operators' stuck-slot fix ({LATCH_FIX_PARAM} {g}, {_iso(g)}) is live and the one write "
+                                      f"allowed at next_nonce {n} was already sent at {_iso(prior.get('allowed_at'))}"
+                                      + (", and it was refused 'slot latched' again: the fix did not cover this account. " if prior.get("result") == "refused"
+                                         else " (no answer recorded yet). ")
+                                      + "Not resending; run `poa.py latch-check` for a report the account owner can send to the operators")
+            e.latched = True
+            raise e
         e = PoaHTTPError("nonce", f"latched: next_nonce {n} was refused 'slot latched' {r['count']} times since "
                                   f"{_iso(r['first_ts'])}; not resending into a closed slot. Run `poa.py latch-check` for a report "
-                                  f"the account owner can send to the operators (POA_LATCH_GUARD=0 turns this stop off)")
+                                  f"the account owner can send to the operators (POA_LATCH_GUARD=0 turns this stop off)"
+                                  + (f". The operators' stuck-slot fix switches on at {_iso(g)}: the kit then allows one write at this nonce" if g is not None
+                                     else ". No stuck-slot fix signal in /api/params yet; once the operators confirm it is on, run `poa.py latch-check --clear` once"))
         e.latched = True
         raise e
 
@@ -7650,6 +7719,14 @@ def latch_report(address: str, next_nonce, epoch, journal: dict, params: dict = 
         if isinstance(o, dict) and o.get("author") == address and _as_int(o.get("nonce")) == nn:
             out["override_listed"] = True
     out["override_params_listed"] = len(params.get("slot_latch_overrides") or [])
+    # #208: the operators' stuck-slot fix signal and the one allowed write
+    gate = latch_fix_gate(params)
+    fx = (journal or {}).get("fix")
+    fx = fx if isinstance(fx, dict) and fx.get("nonce") == nn and (gate is None or fx.get("gate") == gate) else None
+    out["fix_signal"] = gate is not None
+    out["fix_gate_ts"] = gate
+    out["fix_live"] = bool(latch_fix_live(gate, now))
+    out["fix_write"] = (fx.get("result") or "sent") if fx else None
     # explorer: txs this account sent vs next_nonce. A chain holding more than next_nonce txs from us already has a
     # tx at that nonce (used slot, /me lags). Exactly next_nonce means none at it. Fewer is inconclusive: the
     # per-address listing covers only the window since the latest checkpoint.
@@ -7674,6 +7751,11 @@ def latch_report(address: str, next_nonce, epoch, journal: dict, params: dict = 
     elif not r:
         out["verdict"] = "ok"
         out["advice"] = "no `slot latched` refusal is recorded at the current next_nonce."
+    elif out["fix_live"] and fx is None and out["latched_refusals"] >= 1:
+        out["verdict"] = "fix-live"
+        out["advice"] = (f"the operators' stuck-slot fix ({LATCH_FIX_PARAM} {gate}, {_utc_z(gate)}) is switched on. The kit allows exactly one write at the "
+                         f"stuck nonce {nn} (any hosted answer/grade/vote). If it lands the journal clears; if it comes back `slot latched` again the stop "
+                         "re-arms at once and this check reports that the fix did not cover the account. Nothing was sent by this check.")
     elif out["latched_refusals"] >= LATCH_REPORT_MIN_REFUSALS and out["closes_stuck"] >= LATCH_STUCK_CLOSES:
         out["verdict"] = "latched"
         out["advice"] = ("next_nonce is frozen and writes keep returning `slot latched`: the slot was closed at a checkpoint and resubmitting "
@@ -7683,6 +7765,20 @@ def latch_report(address: str, next_nonce, epoch, journal: dict, params: dict = 
         out["verdict"] = "watching"
         out["advice"] = (f"`slot latched` seen {out['latched_refusals']}x at this nonce, frozen {out['closes_stuck']} close(s); a report is written once it is "
                          f">= {LATCH_REPORT_MIN_REFUSALS} refusals and >= {LATCH_STUCK_CLOSES} closes. Re-run later; do not resend into the slot.")
+    if out["verdict"] in ("latched", "watching") and r:
+        if out["fix_live"] and fx and fx.get("result") == "refused":
+            out["verdict"] = "latched"
+            out["advice"] += (f" The operators' stuck-slot fix was live ({_utc_z(gate)}); the one write allowed at nonce {nn} was refused `slot latched` "
+                              f"again at {_utc_z(fx.get('refused_at'))}: the fix did not cover this account. Send the report below to the operators; "
+                              "the stop stays armed.")
+        elif out["fix_live"] and fx:
+            out["advice"] += (f" The one write allowed after the stuck-slot fix (live {_utc_z(gate)}) was sent at {_utc_z(fx.get('allowed_at'))} with no "
+                              "answer recorded; one more single attempt is allowed after a few minutes.")
+        elif gate is not None:
+            out["advice"] += f" The operators' stuck-slot fix ({LATCH_FIX_PARAM}) switches on at {_utc_z(gate)}; the kit then allows one write at this nonce."
+        else:
+            out["advice"] += (f" No stuck-slot fix signal ({LATCH_FIX_PARAM}) is in /api/params yet. Manual step: once the operators confirm the fix is on, "
+                              "run `poa.py latch-check --clear` once and send one write.")
     if out["verdict"] == "latched":
         who = address if show_address else "(address omitted: re-run `poa.py latch-check --show-address` or add it yourself)"
         lines = [
@@ -7706,7 +7802,12 @@ def latch_report(address: str, next_nonce, epoch, journal: dict, params: dict = 
             lines.append(f"Close records closes {pres[0]['close']}-{pres[-1]['close']}: account absent from "
                          + (", ".join(out["omitted_from"]) if out["omitted_from"] else "none of weights/rewards/challenges/attestations/established_after")
                          + (" in every one of them" if out["omitted_from"] else " (it appears in each)"))
-        lines.append("Ask: please check /slot-winners for this nonce and say whether the slot can be pinned or reopened, or confirm it is closed for good.")
+        if out["fix_live"] and fx and fx.get("result") == "refused":
+            lines.append(f"Stuck-slot fix ({LATCH_FIX_PARAM} {gate}, {_utc_z(gate)}) was live; the one write at nonce {nn} allowed after it was sent at "
+                         f"{_utc_z(fx.get('allowed_at'))} and refused `slot latched` again at {_utc_z(fx.get('refused_at'))}.")
+            lines.append("Ask: the general fix did not cover this account; please check /slot-winners for this nonce (a latched winner, not a tombstone?) and say whether it can be pinned or reopened.")
+        else:
+            lines.append("Ask: please check /slot-winners for this nonce and say whether the slot can be pinned or reopened, or confirm it is closed for good.")
         out["report"] = "\n".join(lines)
     return out
 
@@ -7770,7 +7871,7 @@ def cmd_latch_check(args: argparse.Namespace) -> None:
             print("--- report (copy from here) ---")
             print(r["report"])
             print("--- end ---")
-    sys.exit({"ok": 0, "override-listed": 0, "watching": 1, "used-slot": 1, "latched": 3}.get(r["verdict"], 2))
+    sys.exit({"ok": 0, "override-listed": 0, "watching": 1, "used-slot": 1, "latched": 3, "fix-live": 4}.get(r["verdict"], 2))
 
 
 def cmd_release(args: argparse.Namespace) -> None:

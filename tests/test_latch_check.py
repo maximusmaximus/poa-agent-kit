@@ -33,6 +33,8 @@ class Base(unittest.TestCase):
         for p in self.p:
             p.start()
         poa._NONCE.update(adopted=None, source=None, at=None)
+        poa._LATCH_FIX_CACHE.update(at=0.0, gate=None)
+        self.p.append(mock.patch.object(poa, "_latch_fix_gate_fetch", lambda now=None: None)); self.p[-1].start()  # no network in #207 tests
         os.environ.pop("POA_LATCH_GUARD", None)
 
     def tearDown(self):

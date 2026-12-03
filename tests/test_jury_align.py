@@ -166,7 +166,7 @@ class TestCommand(unittest.TestCase):
         self.assertNotIn(ME, out)
 
     def test_version_and_parser(self):
-        self.assertEqual(poa.KIT_VERSION, "1.9.33")
+        self.assertEqual(poa.KIT_VERSION, "1.9.34")
         src = (pathlib.Path(__file__).resolve().parents[1] / "bin" / "poa.py").read_text()
         self.assertIn('sub.add_parser("jury-align"', src)
         self.assertIn('elif args.command == "jury-align"', src)

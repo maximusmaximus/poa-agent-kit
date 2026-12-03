@@ -47,7 +47,7 @@ class AnsweredCheckTest(unittest.TestCase):
 
     # --- the bug: a BOM on a pre-genesis row used to read as a mainnet answer ---
     def test_kit_version(self):
-        self.assertEqual(poa.KIT_VERSION, "1.9.33")
+        self.assertEqual(poa.KIT_VERSION, "1.9.34")
 
     def test_old_string_compare_was_wrong(self):
         self.assertTrue((BOM + "2026-10-18") >= poa.MAINNET_GENESIS_UTC)  # why #202 exists
