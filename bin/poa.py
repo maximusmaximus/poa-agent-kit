@@ -41,7 +41,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.34"
+KIT_VERSION = "1.9.35"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 
 # Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
@@ -4569,6 +4569,147 @@ def _f(v) -> float:
         return float(v)
     except (TypeError, ValueError):
         return 0.0
+
+
+# seat-lapse: near-miss expiries and the 3-of-4 stock, read from keyless close records
+# (SUGGESTIONS.md #206, the part that needs no new exposure)
+LAPSE_AGE_BUCKETS = ((0, 2, "0-2"), (3, 5, "3-5"), (6, 10, "6-10"), (11, 10**9, "11+"))
+
+
+def _lapse_age_bucket(age) -> str:
+    if not isinstance(age, int):
+        return "unknown"
+    for lo, hi, name in LAPSE_AGE_BUCKETS:
+        if lo <= age <= hi:
+            return name
+    return "unknown"
+
+
+def seat_lapse_report(epochs_res, quorum: int = 4, ttl: int = 16, close: int = None) -> dict:
+    """Pure function over a GET /api/epochs response (no network). At close N: TTL expiries
+    (basis.settled rows with expired=true) split by grades held in close N-1's pending snapshot,
+    near_miss_expiry = expiries that held quorum-1 grades / expiries with a known grade count,
+    the quorum-1 pending stock by age (N - since), panel-width and grade-count distributions,
+    empty-panel rows by age, the share of each grade bucket that left the book since N-1, and
+    the rows TTL takes at the next close by grades held. Read-only; changes no grade or vote."""
+    eps = _epoch_list(epochs_res)
+    with_pending = [i for i, e in enumerate(eps)
+                    if isinstance(e.get("basis"), dict) and isinstance(e["basis"].get("pending"), dict)]
+    if not with_pending:
+        return {"ok": False, "error": "no close record with basis.pending in the /api/epochs response"}
+    if close is None:
+        idx = with_pending[-1]
+    else:
+        idx = next((i for i in with_pending if int(eps[i]["epoch"]) == int(close)), None)
+        if idx is None:
+            return {"ok": False, "error": f"close E{close} with basis.pending is not in the fetched window "
+                                          f"(E{eps[0]['epoch']}-E{eps[-1]['epoch']}); raise --closes"}
+    e = eps[idx]
+    n = int(e["epoch"])
+    b = e["basis"]
+    pending = {norm_txid(k): v for k, v in b["pending"].items() if norm_txid(k) and isinstance(v, dict)}
+    prev = eps[idx - 1] if idx > 0 and int(eps[idx - 1]["epoch"]) == n - 1 else None
+    pb = prev.get("basis") if isinstance(prev, dict) and isinstance(prev.get("basis"), dict) else {}
+    prev_pending = ({norm_txid(k): v for k, v in pb["pending"].items() if norm_txid(k) and isinstance(v, dict)}
+                    if isinstance(pb.get("pending"), dict) else None)
+    near = quorum - 1
+    gkey = lambda g: str(min(int(g), quorum))
+
+    held = {str(g): 0 for g in range(quorum + 1)}
+    held["unknown"] = 0
+    expired = [s for s in (b.get("settled") or []) if isinstance(s, dict) and s.get("expired") is True]
+    for s in expired:
+        pr = prev_pending.get(norm_txid(s.get("answer"))) if prev_pending is not None else None
+        if pr is None:
+            held["unknown"] += 1
+        else:
+            held[gkey(_pending_grade_count(pr))] += 1
+    known = len(expired) - held["unknown"]
+
+    grades_dist, widths, stock, empty = {}, {}, {}, {}
+    due_next = {str(g): 0 for g in range(quorum + 1)}
+    for r in pending.values():
+        g = _pending_grade_count(r)
+        w = len(r.get("panel") or [])
+        since = r.get("since") if isinstance(r.get("since"), int) else None
+        age = (n - since) if since is not None else None
+        grades_dist[gkey(g)] = grades_dist.get(gkey(g), 0) + 1
+        widths[str(w)] = widths.get(str(w), 0) + 1
+        if g == near:
+            k = _lapse_age_bucket(age)
+            stock[k] = stock.get(k, 0) + 1
+        if w == 0:
+            k = _lapse_age_bucket(age)
+            empty[k] = empty.get(k, 0) + 1
+        if since is not None and since + ttl <= n + 1:
+            due_next[gkey(g)] += 1
+    order = [name for _, _, name in LAPSE_AGE_BUCKETS] + ["unknown"]
+    by_age = lambda d: {k: d[k] for k in order if d.get(k)}
+
+    left = None
+    if prev_pending is not None:
+        left = {}
+        for k, r in prev_pending.items():
+            gk = gkey(_pending_grade_count(r))
+            row = left.setdefault(gk, {"rows": 0, "left": 0})
+            row["rows"] += 1
+            row["left"] += 0 if k in pending else 1
+        for row in left.values():
+            row["rate"] = round(row["left"] / row["rows"], 3) if row["rows"] else None
+        left = {k: left[k] for k in sorted(left, key=int)}
+
+    return {
+        "ok": True, "read_only": True, "close": n, "previous_close": (n - 1 if prev_pending is not None else None),
+        "grade_quorum": quorum, "pending_ttl_epochs": ttl,
+        "expired_total": len(expired), "expired_by_grades_held": {k: v for k, v in held.items() if v or k != "unknown"},
+        "near_miss_expiry": {"held": held[str(near)], "of": known,
+                             "rate": round(held[str(near)] / known, 3) if known else None},
+        "pending_total": len(pending),
+        "pending_by_grades": {k: grades_dist[k] for k in sorted(grades_dist, key=int)},
+        "near_quorum_stock_by_age": by_age(stock), "near_quorum_stock": sum(stock.values()),
+        "panel_width": {k: widths[k] for k in sorted(widths, key=int)},
+        "empty_panel_by_age": by_age(empty), "empty_panel": sum(empty.values()),
+        "left_book_since_previous_by_grades": left,
+        "ttl_due_next_close_by_grades": due_next,
+        "notes": ("Grades held at expiry come from close N-1's pending snapshot, so seals added during epoch N are not "
+                  "counted ('unknown' = row absent from N-1, or N-1 not fetched). 'left the book' counts any exit "
+                  "(passed, failed or expired). ttl_due_next_close assumes no settle cap. Ages are N - since."),
+    }
+
+
+def cmd_seat_lapse(args: argparse.Namespace) -> None:
+    params = {}
+    try:
+        params = api_call("GET", "/api/params", need_key=False, timeout=30, retries=1)
+    except Exception:
+        params = {}
+    quorum = int(params.get("grade_quorum", 4) or 4)
+    ttl = int(params.get("pending_ttl_epochs", 16) or 16)
+    epochs_res = read_epochs(timeout=args.timeout, retries=2, last=max(2, int(args.closes or 2)))
+    res = seat_lapse_report(epochs_res, quorum=quorum, ttl=ttl, close=args.close)
+    if args.json or not res.get("ok"):
+        print(json.dumps(res, indent=2))
+        if not res.get("ok"):
+            sys.exit(2)
+        return
+    nm = res["near_miss_expiry"]
+    q1 = quorum - 1
+    print(f"close E{res['close']}  quorum {quorum}  ttl {ttl}  pending {res['pending_total']}  "
+          f"(grades held from E{res['previous_close']})" if res["previous_close"] is not None else
+          f"close E{res['close']}  quorum {quorum}  ttl {ttl}  pending {res['pending_total']}  (previous close not fetched)")
+    rate = f"{nm['rate'] * 100:.0f}%" if nm["rate"] is not None else "n/a"
+    print(f"  near_miss_expiry: {nm['held']} / {nm['of']} TTL expiries held {q1} of {quorum} grades ({rate})")
+    print("  expiries by grades held: " + ", ".join(f"{k}: {v}" for k, v in res["expired_by_grades_held"].items()))
+    print(f"  {q1}-of-{quorum} pending stock: {res['near_quorum_stock']}  by age in closes: "
+          + (", ".join(f"{k}: {v}" for k, v in res["near_quorum_stock_by_age"].items()) or "none"))
+    print("  pending by grades: " + ", ".join(f"{k}: {v}" for k, v in res["pending_by_grades"].items()))
+    print("  panel width: " + ", ".join(f"{k}: {v}" for k, v in res["panel_width"].items()))
+    print(f"  empty panel (never dealt): {res['empty_panel']}  by age: "
+          + (", ".join(f"{k}: {v}" for k, v in res["empty_panel_by_age"].items()) or "none"))
+    if res["left_book_since_previous_by_grades"]:
+        print("  left the book since previous close, by grades held then: " + ", ".join(
+            f"{k}: {v['left']}/{v['rows']} ({(v['rate'] or 0) * 100:.1f}%)" for k, v in res["left_book_since_previous_by_grades"].items()))
+    print("  TTL takes at the next close, by grades held: " + ", ".join(f"{k}: {v}" for k, v in res["ttl_due_next_close_by_grades"].items()))
 
 
 def _epoch_list(epochs_res) -> list:
@@ -11316,6 +11457,11 @@ def main() -> None:
     p_bl.add_argument("--table", action="store_true", help="With --mine: plain-text table instead of JSON")
     p_bl.add_argument("--log", default="", help="With --mine: handoff LOG.md for our answer txids (default $POA_HANDOFF_LOG or ~/poa-handoff/LOG.md)")
 
+    p_sl = sub.add_parser("seat-lapse", help="Keyless: near-miss TTL expiries (rows that held quorum-1 grades), the quorum-1 pending stock by age, panel widths and empty-panel rows from public close records (SUGGESTIONS #206)")
+    p_sl.add_argument("--close", type=int, default=None, help="Close to report (default: newest with basis.pending)")
+    p_sl.add_argument("--closes", type=int, default=2, help="How many newest close bodies to fetch (default 2; raise it for an older --close)")
+    p_sl.add_argument("--json", action="store_true", help="JSON output")
+    p_sl.add_argument("--timeout", type=int, default=90, help="Timeout for the large /api/epochs read (default 90s)")
     p_dp = sub.add_parser("disposal", help="Keyless: per pending answer, nominal due close, projected disposal close under the settle cap, seals and observed jury odds; terminal state if it already left pending")
     p_dp.add_argument("txid", nargs="*", help="Answer txids (full 64-hex or 8+ char prefix); default: our own answers")
     p_dp.add_argument("--mine", action="store_true", help="Add our own answer txids (explorer + handoff log) to any given")
@@ -11799,6 +11945,8 @@ def main() -> None:
                 sys.exit(2)
         elif args.command == "backlog":
             cmd_backlog(args)
+        elif args.command == "seat-lapse":
+            cmd_seat_lapse(args)
         elif args.command == "disposal":
             cmd_disposal(args)
         elif args.command == "close-health":
