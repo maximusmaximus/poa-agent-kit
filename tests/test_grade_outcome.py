@@ -212,7 +212,7 @@ class Classify503BodyTests(Offline):
         self.assertEqual(poa.classify_grade_outcome({"error": "maintenance halt"}, 503)["outcome"], "halted")
 
     def test_kit_version(self):
-        self.assertEqual(poa.KIT_VERSION, "1.9.36")
+        self.assertEqual(poa.KIT_VERSION, "1.9.37")
 
 
 def _err(msg, status=503, kind="server", retry_after=15):

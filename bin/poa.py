@@ -41,7 +41,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.36"
+KIT_VERSION = "1.9.37"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 
 # Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
@@ -7590,11 +7590,13 @@ def gated_rules_report(params, now_ts=None) -> dict:
                              if roa is not None else
                              {"served": False, "effect": "off (attest-batches with a qualifying swap-fill attestation are refused with f3_batch_fill; "
                                                          "releases happen at the node's next full re-derive)"})
-    # att_loose_off_from_epoch: served from Dec 5 2026 alongside release_on_att_from_ts. The operators have not published what it does and
-    # it is not in the cached client 6531b985, so this reports the value only and does not guess an effect.
+    # att_loose_off_from_epoch: served from Dec 5 2026. Operator comment 39076 on LabLeak post 3660 (1:34 PM PT Dec 5):
+    # from that close the node keeps attestations in an append-only log instead of separate files; nothing changes for clients.
     lo = _int_param(params.get("att_loose_off_from_epoch"))
     out["att_loose_off"] = ({"served": True, "from_epoch": lo,
-                             "effect": f"served from close E{lo}; effect not documented by the operators (not in client 6531b985), value shown as served"}
+                             "effect": (f"from close E{lo}: the node keeps attestations in an append-only log instead of separate files; "
+                                        "clients are unchanged (single atts and the hosted attest-fill route are accepted and count as before; "
+                                        "operator comment 39076 on post 3660)")}
                             if lo is not None else {"served": False, "effect": "not served"})
     return out
 

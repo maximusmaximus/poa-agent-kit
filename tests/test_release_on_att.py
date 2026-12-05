@@ -1,4 +1,4 @@
-"""Mocked tests for kit 1.9.36: `poa.py release` reports release_on_att_from_ts (#2004(2) swap release at the attest-batch)
+"""Mocked tests for kit 1.9.37: `poa.py release` reports release_on_att_from_ts (#2004(2) swap release at the attest-batch)
 and att_loose_off_from_epoch, both first served in /api/params on Dec 5 2026. Display only. No network, no real key.
 Run: python3 -m unittest tests/test_release_on_att.py"""
 import argparse, contextlib, importlib.util, io, json, os, pathlib, tempfile, unittest
@@ -32,10 +32,12 @@ class ReleaseOnAttTests(unittest.TestCase):
         self.assertEqual(before["from_utc"], "2026-12-05T20:00:00+00:00")
         self.assertEqual(before["from_pt"], "2026-12-05 12:00 PM PT")
 
-    def test_att_loose_off_reports_value_without_guessing(self):
+    def test_att_loose_off_reports_storage_change(self):
         x = poa.gated_rules_report(LIVE)["att_loose_off"]
         self.assertEqual((x["served"], x["from_epoch"]), (True, 167))
-        self.assertIn("not documented", x["effect"])
+        self.assertIn("append-only log", x["effect"])
+        self.assertIn("clients are unchanged", x["effect"])
+        self.assertIn("39076", x["effect"])
 
     def test_bool_and_string_are_not_values(self):
         g = poa.gated_rules_report({"release_on_att_from_ts": True, "att_loose_off_from_epoch": "167"})
