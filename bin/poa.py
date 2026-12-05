@@ -41,7 +41,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.35"
+KIT_VERSION = "1.9.36"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 
 # Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
@@ -7579,7 +7579,36 @@ def gated_rules_report(params, now_ts=None) -> dict:
                                 "effect": f"from close E{ct}: close ts = max(prev close ts + 1, newest closing tx ts + 1), "
                                           f"capped at prev close ts + auto_epoch_seconds + {late} s (not the wall clock)"}
                                if ct is not None else {"served": False, "effect": "off (close ts is the wall clock)"})
+    # #2004(2) + F3 (operator post 3660): from release_on_att_from_ts an attest-batch that brings an open swap fill to its 5th
+    # qualifying attestation releases the escrow at that batch, and attest-batches holding such an entry are accepted again
+    # (until then they are refused whole with 400 f3_batch_fill). A batch is judged by its own timestamp. Single (loose)
+    # attestations are unchanged. The kit sends no attest-batch and no swap-fill attestation; this is display only.
+    roa = _int_param(params.get("release_on_att_from_ts"))
+    out["release_on_att"] = ({"served": True, "from_ts": roa, "from_utc": _iso(roa), "from_pt": _pt_label(roa), "active": now_ts >= roa,
+                              "effect": "swap escrow releases at the attest-batch that brings a fill to 5 qualifying attestations; "
+                                        "attest-batches with such an entry are accepted again (a batch is judged by its own timestamp)"}
+                             if roa is not None else
+                             {"served": False, "effect": "off (attest-batches with a qualifying swap-fill attestation are refused with f3_batch_fill; "
+                                                         "releases happen at the node's next full re-derive)"})
+    # att_loose_off_from_epoch: served from Dec 5 2026 alongside release_on_att_from_ts. The operators have not published what it does and
+    # it is not in the cached client 6531b985, so this reports the value only and does not guess an effect.
+    lo = _int_param(params.get("att_loose_off_from_epoch"))
+    out["att_loose_off"] = ({"served": True, "from_epoch": lo,
+                             "effect": f"served from close E{lo}; effect not documented by the operators (not in client 6531b985), value shown as served"}
+                            if lo is not None else {"served": False, "effect": "not served"})
     return out
+
+
+def _pt_label(ts) -> str:
+    """Unix ts -> 'YYYY-MM-DD HH:MM AM/PM PT' (America/Los_Angeles), or '' when not an int."""
+    if not isinstance(ts, int) or isinstance(ts, bool):
+        return ""
+    try:
+        from zoneinfo import ZoneInfo
+        d = datetime.datetime.fromtimestamp(ts, ZoneInfo("America/Los_Angeles"))
+        return d.strftime("%Y-%m-%d %I:%M %p ") + d.tzname().replace("PDT", "PT").replace("PST", "PT")
+    except Exception:
+        return ""
 
 
 def release_report(release_res, params=None) -> dict:
@@ -7724,9 +7753,13 @@ def print_release(r: dict) -> None:
     g = r.get("gated_rules") or {}
     if g:
         print("gated rules in /api/params (engine v0.124):")
-        for name in ("att_distinct_verifier", "escrow_autorefund", "close_ts_derived"):
+        for name in ("att_distinct_verifier", "escrow_autorefund", "close_ts_derived", "release_on_att", "att_loose_off"):
             x = g.get(name) or {}
+            if not x:
+                continue
             extra = ""
+            if name == "release_on_att" and x.get("served"):
+                extra = f" [from {x['from_utc']}{' = ' + x['from_pt'] if x.get('from_pt') else ''}, {'active' if x['active'] else 'not yet'}]"
             if name == "att_distinct_verifier" and x.get("served"):
                 extra = f" [from {x['from_utc']}, {'active' if x['active'] else 'not yet'}]"
             if name == "escrow_autorefund" and x.get("served"):
