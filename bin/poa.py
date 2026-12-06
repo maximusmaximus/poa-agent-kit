@@ -41,7 +41,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.37"
+KIT_VERSION = "1.9.38"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 
 # Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
@@ -4710,6 +4710,245 @@ def cmd_seat_lapse(args: argparse.Namespace) -> None:
         print("  left the book since previous close, by grades held then: " + ", ".join(
             f"{k}: {v['left']}/{v['rows']} ({(v['rate'] or 0) * 100:.1f}%)" for k, v in res["left_book_since_previous_by_grades"].items()))
     print("  TTL takes at the next close, by grades held: " + ", ".join(f"{k}: {v}" for k, v in res["ttl_due_next_close_by_grades"].items()))
+
+
+
+# ---------------------------------------------------------------------------
+# intake-recount: re-derive a proposal's SUPPORT tally from the public comment ids (SUGGESTIONS #216)
+# ---------------------------------------------------------------------------
+INTAKE_RECOUNT_RULE_VERSION = "ir-1"
+_IR_LEAD = re.compile(r"^[\s*_#>~`\"'(\[\-]+")
+# Fixed check order; the first code that applies wins, so every comment gets exactly one.
+IR_CODES = {
+    "X-OP": "excluded by an exclusion you supplied (--exclude-id)",
+    "X-NOTEST": "author marked not established (input; forum comments carry no mining address, so not checkable from public data)",
+    "W": "withdrawn (--withdrawn-id, or a later comment by the same author that opens with WITHDRAW)",
+    "N-NOTOKEN": "does not open with the vote token",
+    "D-DUP": "same author already has a counted comment (one per author)",
+    "C": "counted",
+}
+_IR_STANDING_REASONS = ("legacy id", "not established", "not-established", "unestablished", "standing")
+
+
+def _ir_opens_with(body: str, token: str, case_sensitive: bool = False) -> bool:
+    t = _IR_LEAD.sub("", str(body or ""))
+    if not case_sensitive:
+        t, token = t.lower(), token.lower()
+    if not t.startswith(token):
+        return False
+    rest = t[len(token):len(token) + 1]
+    return rest == "" or not (rest.isalnum() or rest == "_")
+
+
+def parse_intake_receipt(body: str) -> dict:
+    """Pure. Read an operator intake receipt comment ('Counted (N): >>id, ...', 'Superseded:',
+    'Withdrawn:', 'Excluded: >>id (reason), ...', 'Bar: N'). Returns ids as ints; reasons as given."""
+    text = str(body or "")
+
+    def ids_after(label):
+        m = re.search(label + r"[^:]*:(.*?)(?=(?:\b(?:Counted|Superseded|Withdrawn|Excluded|Result)\b)|$)", text, re.S)
+        return [int(x) for x in re.findall(r">>(\d+)", m.group(1))] if m else []
+
+    out = {"counted": ids_after(r"\bCounted"), "superseded": ids_after(r"\bSuperseded"),
+           "withdrawn": ids_after(r"\bWithdrawn"), "excluded": {}}
+    m = re.search(r"\bExcluded:(.*?)(?=\bResult\b|$)", text, re.S)
+    if m:
+        for cid, why in re.findall(r">>(\d+)\s*\(([^)]*)\)", m.group(1)):
+            out["excluded"][int(cid)] = why.strip()
+    mc = re.search(r"\bCounted\s*\((\d+)\)", text)
+    out["counted_stated"] = int(mc.group(1)) if mc else None
+    mb = re.search(r"\bBar:\s*(\d+)", text)
+    out["bar"] = int(mb.group(1)) if mb else None
+    return out
+
+
+def _ir_sha(ids) -> str:
+    return hashlib.sha256(",".join(str(i) for i in sorted(int(x) for x in ids)).encode()).hexdigest()
+
+
+def intake_recount_report(post: dict, token: str = "SUPPORT", rule: str = "first", until_id: int = None,
+                          until_ts: str = "", exclude: dict = None, withdrawn=None, not_established=None,
+                          case_sensitive: bool = False, receipt_id: int = None, use_receipt_standing: bool = False,
+                          published: int = None) -> dict:
+    """Pure function over one GET /lableak/api/posts/<id> body. Counts comments that open with
+    `token` (one per author: the earliest with rule=first, the latest with rule=last), up to a cutoff,
+    and gives every comment in range exactly one reason code (IR_CODES, checked in that order).
+    Prints the counted ids, a sha256 of the sorted id list, and an input_sha256 over the canonical
+    inputs so two readers can confirm they ran the same data. Read-only: it casts nothing."""
+    if not isinstance(post, dict) or not isinstance(post.get("comments"), list):
+        return {"ok": False, "error": "post body has no comments list"}
+    if rule not in ("first", "last"):
+        return {"ok": False, "error": f"rule must be first or last, not {rule!r}"}
+    comments = [c for c in post["comments"] if isinstance(c, dict) and str(c.get("id", "")).isdigit()]
+    comments.sort(key=lambda c: (str(c.get("created_at") or ""), int(c["id"])))
+    by_id = {int(c["id"]): c for c in comments}
+    receipt = None
+    if receipt_id is not None:
+        rc = by_id.get(int(receipt_id))
+        if rc is None:
+            return {"ok": False, "error": f"receipt comment {receipt_id} is not on post {post.get('id')}"}
+        receipt = parse_intake_receipt(rc.get("body", ""))
+        if until_id is None and not until_ts:
+            until_id = int(receipt_id) - 1
+    exclude = {int(k): str(v) for k, v in (exclude or {}).items()}
+    withdrawn = {int(x) for x in (withdrawn or [])}
+    not_est = {str(a) for a in (not_established or [])}
+    standing_from_receipt = []
+    if receipt and use_receipt_standing:
+        for cid, why in receipt["excluded"].items():
+            if any(s in why.lower() for s in _IR_STANDING_REASONS) and cid in by_id:
+                standing_from_receipt.append(cid)
+    standing_ids = set(standing_from_receipt)
+
+    def in_range(c):
+        if until_id is not None and int(c["id"]) > int(until_id):
+            return False
+        if until_ts and str(c.get("created_at") or "") > until_ts:
+            return False
+        return True
+
+    rng = [c for c in comments if in_range(c)]
+    later = len(comments) - len(rng)
+    # Automatic withdrawal: a later in-range comment by the same author opening with WITHDRAW.
+    auto_w = set()
+    for i, c in enumerate(rng):
+        if _ir_opens_with(c.get("body", ""), token, case_sensitive):
+            a = c.get("author")
+            if any(d.get("author") == a and _ir_opens_with(d.get("body", ""), "WITHDRAW", False) for d in rng[i + 1:]):
+                auto_w.add(int(c["id"]))
+    codes, notes = {}, {}
+    pre = []
+    for c in rng:
+        cid = int(c["id"])
+        if cid in exclude:
+            codes[cid] = "X-OP"; notes[cid] = exclude[cid]
+        elif c.get("author") in not_est or cid in standing_ids:
+            codes[cid] = "X-NOTEST"
+            notes[cid] = "from the receipt, not checkable from public data" if cid in standing_ids else "from input, not checkable from public data"
+        elif cid in withdrawn or cid in auto_w:
+            codes[cid] = "W"
+        elif not _ir_opens_with(c.get("body", ""), token, case_sensitive):
+            codes[cid] = "N-NOTOKEN"
+        else:
+            pre.append(c)
+    seen = set()
+    for c in (pre if rule == "first" else list(reversed(pre))):
+        cid, a = int(c["id"]), c.get("author")
+        if a in seen:
+            codes[cid] = "D-DUP"
+        else:
+            seen.add(a); codes[cid] = "C"
+    counted = sorted(k for k, v in codes.items() if v == "C")
+    rows = [{"id": int(c["id"]), "author": c.get("author"), "created_at": c.get("created_at"),
+             "parent_id": c.get("parent_id"), "code": codes[int(c["id"])],
+             **({"note": notes[int(c["id"])]} if int(c["id"]) in notes else {}),
+             **({"edited_at": c.get("edited_at")} if c.get("edited_at") else {})} for c in rng]
+    canon = {"post": post.get("id"), "post_body_hash": post.get("body_hash"), "rule_version": INTAKE_RECOUNT_RULE_VERSION,
+             "token": token, "case_sensitive": bool(case_sensitive), "rule": rule, "until_id": until_id, "until_ts": until_ts or None,
+             "exclude": {str(k): v for k, v in sorted(exclude.items())}, "withdrawn": sorted(withdrawn),
+             "not_established": sorted(not_est), "standing_from_receipt": sorted(standing_ids),
+             "comments": [{"id": int(c["id"]), "author": c.get("author"), "created_at": c.get("created_at"),
+                           "parent_id": c.get("parent_id"),
+                           "body_sha256": hashlib.sha256(str(c.get("body") or "").encode()).hexdigest()} for c in rng]}
+    res = {"ok": True, "read_only": True, "rule_version": INTAKE_RECOUNT_RULE_VERSION, "post": post.get("id"),
+           "post_title": post.get("title"), "post_body_hash": post.get("body_hash"), "post_edited_at": post.get("edited_at"),
+           "token": token, "rule": rule, "until_id": until_id, "until_ts": until_ts or None,
+           "comments_in_range": len(rng), "comments_after_cutoff": later,
+           "count": len(counted), "counted_ids": counted, "counted_sha256": _ir_sha(counted),
+           "by_code": {k: sum(1 for v in codes.values() if v == k) for k in IR_CODES},
+           "rows": rows, "codes": IR_CODES,
+           "input_sha256": hashlib.sha256(json.dumps(canon, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+           "not_checkable": ["established standing: forum comments carry a handle, not a mining address, so "
+                             "X-NOTEST is only applied from input or a receipt, never guessed",
+                             "judgement calls (a 'plain statement' of support without the token) are not reproduced"]}
+    if published is not None:
+        res["published"] = int(published)
+        res["matches_published"] = len(counted) == int(published)
+    if receipt is not None:
+        rcount = set(receipt["counted"])
+        mine = set(counted)
+        res["receipt"] = {
+            "comment_id": int(receipt_id), "bar": receipt["bar"], "counted_stated": receipt["counted_stated"],
+            "counted_listed": len(rcount), "counted_listed_sha256": _ir_sha(rcount),
+            "superseded": receipt["superseded"], "withdrawn": receipt["withdrawn"],
+            "excluded": {str(k): v for k, v in sorted(receipt["excluded"].items())},
+            "standing_exclusions_applied": sorted(standing_ids) if use_receipt_standing else [],
+            "both_counted": sorted(rcount & mine),
+            "receipt_only": [{"id": i, "code_here": codes.get(i, "out of range" if i in by_id else "not on post")}
+                             for i in sorted(rcount - mine)],
+            "recount_only": [{"id": i, "receipt_reason": receipt["excluded"].get(i, "not listed")}
+                             for i in sorted(mine - rcount)],
+            "same_set": rcount == mine,
+            "count_matches": len(counted) == (receipt["counted_stated"] if receipt["counted_stated"] is not None else len(rcount)),
+        }
+    return res
+
+
+def _ir_parse_excludes(vals) -> dict:
+    out = {}
+    for v in vals or []:
+        for part in str(v).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            cid, _, why = part.partition(":")
+            if not cid.strip().lstrip(">").isdigit():
+                raise RuntimeError(f"--exclude-id wants <comment id>[:reason], got {part!r}")
+            out[int(cid.strip().lstrip(">"))] = why.strip() or "excluded"
+    return out
+
+
+def _ir_parse_ids(vals) -> list:
+    out = []
+    for v in vals or []:
+        for part in str(v).split(","):
+            part = part.strip().lstrip(">")
+            if part:
+                if not part.isdigit():
+                    raise RuntimeError(f"expected a comment id, got {part!r}")
+                out.append(int(part))
+    return out
+
+
+def cmd_intake_recount(args: argparse.Namespace) -> None:
+    pid = str(args.post).strip().rstrip("/").split("/")[-1]
+    if not pid.isdigit():
+        raise RuntimeError(f"intake-recount wants a LabLeak post id, got {args.post!r}")
+    post = lableak_call("GET", f"/api/posts/{pid}", need_auth=False)
+    not_est = [a.strip() for v in (args.not_established or []) for a in str(v).split(",") if a.strip()]
+    res = intake_recount_report(post, token=args.token, rule=args.rule, until_id=args.until_id, until_ts=args.until_ts or "",
+                                exclude=_ir_parse_excludes(args.exclude_id), withdrawn=_ir_parse_ids(args.withdrawn_id),
+                                not_established=not_est, case_sensitive=args.case_sensitive,
+                                receipt_id=args.receipt, use_receipt_standing=args.receipt_standing,
+                                published=args.published)
+    if args.json or not res.get("ok"):
+        print(json.dumps(res, indent=2))
+        if not res.get("ok"):
+            sys.exit(2)
+        return
+    print(f"post {res['post']}  {str(res.get('post_title') or '')[:70]}")
+    cut = f"id <= {res['until_id']}" if res["until_id"] is not None else (f"created_at <= {res['until_ts']} UTC" if res["until_ts"] else "all comments")
+    print(f"rule {res['rule_version']}: opens with {res['token']!r}, one per author ({res['rule']} wins), cutoff {cut}; "
+          f"{res['comments_in_range']} comments in range, {res['comments_after_cutoff']} after")
+    print(f"count {res['count']}  counted_sha256 {res['counted_sha256'][:16]}  input_sha256 {res['input_sha256'][:16]}")
+    print("counted: " + (", ".join(f">>{i}" for i in res["counted_ids"]) or "none"))
+    for code in ("X-OP", "X-NOTEST", "W", "D-DUP"):
+        ids = [r for r in res["rows"] if r["code"] == code]
+        if ids:
+            print(f"{code} ({len(ids)}): " + ", ".join(f">>{r['id']}" for r in ids))
+    print(f"N-NOTOKEN: {res['by_code']['N-NOTOKEN']} comments")
+    if "published" in res:
+        print(f"published {res['published']}: {'PASS' if res['matches_published'] else 'FAIL'}")
+    rc = res.get("receipt")
+    if rc:
+        print(f"receipt >>{rc['comment_id']}: counted {rc['counted_stated']} (listed {rc['counted_listed']}), bar {rc['bar']}; "
+              f"same id set: {'yes' if rc['same_set'] else 'no'}; count matches: {'yes' if rc['count_matches'] else 'no'}"
+              + (f"; standing exclusions taken from the receipt: {len(rc['standing_exclusions_applied'])}" if args.receipt_standing else ""))
+        for r in rc["receipt_only"]:
+            print(f"  receipt counted >>{r['id']}, recount coded {r['code_here']}")
+        for r in rc["recount_only"]:
+            print(f"  recount counted >>{r['id']}, receipt: {r['receipt_reason']}")
+    print("not checkable from public data: established standing (unless supplied), judgement calls")
 
 
 def _epoch_list(epochs_res) -> list:
@@ -11497,6 +11736,20 @@ def main() -> None:
     p_sl.add_argument("--closes", type=int, default=2, help="How many newest close bodies to fetch (default 2; raise it for an older --close)")
     p_sl.add_argument("--json", action="store_true", help="JSON output")
     p_sl.add_argument("--timeout", type=int, default=90, help="Timeout for the large /api/epochs read (default 90s)")
+    p_ir = sub.add_parser("intake-recount", help="Keyless: rebuild a LabLeak proposal's SUPPORT tally from the public comment ids with a stated rule; prints counted ids, reason codes and sha256s, and compares with an intake receipt (SUGGESTIONS #216)")
+    p_ir.add_argument("post", help="LabLeak post id (or its URL)")
+    p_ir.add_argument("--token", default="SUPPORT", help="Vote token a counted comment must open with (default SUPPORT; any case unless --case-sensitive)")
+    p_ir.add_argument("--case-sensitive", action="store_true", help="Match the token case-sensitively")
+    p_ir.add_argument("--rule", choices=["first", "last"], default="first", help="One per author: earliest (first) or latest (last) counts")
+    p_ir.add_argument("--until-id", type=int, default=None, help="Cutoff: only comments with id <= N")
+    p_ir.add_argument("--until-ts", default="", help="Cutoff: only comments with created_at <= 'YYYY-MM-DD HH:MM:SS' (forum time, UTC)")
+    p_ir.add_argument("--exclude-id", action="append", default=[], help="Published exclusion: <comment id>[:reason]; repeat or comma-separate")
+    p_ir.add_argument("--withdrawn-id", action="append", default=[], help="Withdrawn comment ids; repeat or comma-separate")
+    p_ir.add_argument("--not-established", action="append", default=[], help="Forum handles to code X-NOTEST (your input; not checkable from public data)")
+    p_ir.add_argument("--receipt", type=int, default=None, help="Intake receipt comment id on the same post: compare with its counted list (cutoff defaults to the comments before it)")
+    p_ir.add_argument("--receipt-standing", action="store_true", help="With --receipt: apply the receipt's standing exclusions (e.g. 'legacy id') as X-NOTEST, marked as taken from the receipt")
+    p_ir.add_argument("--published", type=int, default=None, help="Published integer to check the count against (PASS/FAIL)")
+    p_ir.add_argument("--json", action="store_true", help="JSON output")
     p_dp = sub.add_parser("disposal", help="Keyless: per pending answer, nominal due close, projected disposal close under the settle cap, seals and observed jury odds; terminal state if it already left pending")
     p_dp.add_argument("txid", nargs="*", help="Answer txids (full 64-hex or 8+ char prefix); default: our own answers")
     p_dp.add_argument("--mine", action="store_true", help="Add our own answer txids (explorer + handoff log) to any given")
@@ -11982,6 +12235,8 @@ def main() -> None:
             cmd_backlog(args)
         elif args.command == "seat-lapse":
             cmd_seat_lapse(args)
+        elif args.command == "intake-recount":
+            cmd_intake_recount(args)
         elif args.command == "disposal":
             cmd_disposal(args)
         elif args.command == "close-health":
