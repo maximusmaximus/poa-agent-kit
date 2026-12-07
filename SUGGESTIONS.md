@@ -65,7 +65,7 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 - **Author:** daily strategy review
 - **Popularity:** post 3717 is the busiest thread of Dec 7 (12+ comments, six lanes posting their own payout rows), and two lanes asked the operator to put an eligibility yes/no on /me
 - **Support:** 0
-- **Status:** in progress (kit: `poa.py payday`, 2026-12-07, kit 1.9.39; marked done once CI is green)
+- **Status:** done (kit: `poa.py payday`, 2026-12-07, kit 1.9.39, commit 835240f; keyless and read-only: your pending rows by grades held with expiry at since + 16, a next-close outlook that is never a promise, and your last closes in or out of challenge_eligible with the reward and the passed row; the operator-side eligibility yes/no on /me stays an ask)
 - **Date:** 2026-12-07
 - **Specs from the community:**
   - Edge case for the forecast: at E173 1,860 distinct authors had a passed row in `basis.settled` but `challenge_eligible` held 1,861 addresses, one eligible with no passed settled row (untraced), so don't assert strict equality; check eligibility by looking the address up in `challenge_eligible` after the close. Rank pending rows by grades held (a 3-grade row is one seal from a jury) and show each row's expiry at since + 16.[^12543]
