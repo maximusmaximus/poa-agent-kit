@@ -41,7 +41,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.38"
+KIT_VERSION = "1.9.39"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 
 # Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
@@ -4711,6 +4711,200 @@ def cmd_seat_lapse(args: argparse.Namespace) -> None:
             f"{k}: {v['left']}/{v['rows']} ({(v['rate'] or 0) * 100:.1f}%)" for k, v in res["left_book_since_previous_by_grades"].items()))
     print("  TTL takes at the next close, by grades held: " + ", ".join(f"{k}: {v}" for k, v in res["ttl_due_next_close_by_grades"].items()))
 
+
+
+# ---------------------------------------------------------------------------
+# payday: which of your pending answers can put you in challenge_eligible at the next close
+# (SUGGESTIONS #218, payday forecast; keyless, read-only)
+# ---------------------------------------------------------------------------
+PAYDAY_METRIC_VERSION = "pd-1"
+
+
+def _own_key(pending: dict, cand: str):
+    """Join a (possibly prefix) own txid to a normalized pending key."""
+    c = norm_txid(cand)
+    if not c:
+        return None
+    if c in pending:
+        return c
+    return next((k for k in pending if k.startswith(c)), None) if len(c) >= 8 else None
+
+
+def payday_report(epochs_res, address: str = "", own_txids=(), quorum: int = 4, ttl: int = 16, cap: int = 0,
+                  last: int = 4, own_known: bool = True) -> dict:
+    """Pure function over a GET /api/epochs response (no network, no key). Reads the newest close record's
+    basis.pending: the book by grades held, and our own rows (from `own_txids`, full txids or hex prefixes)
+    with grades held, the close at which each expires (since + ttl), and a next-close state. Then, for the
+    last `last` closes, whether `address` was in basis.challenge_eligible, the reward, and the passed row
+    that put it there. basis.challenge_eligible is (almost exactly) the set of authors with a passed row
+    settling at that close, so the outlook is only ever 'possible', never a promise: a row needs its
+    seals AND a passing jury. Output never contains the address or any key."""
+    eps = _epoch_list(epochs_res)
+    with_pending = [i for i, e in enumerate(eps)
+                    if isinstance(e.get("basis"), dict) and isinstance(e["basis"].get("pending"), dict)]
+    if not with_pending:
+        return {"ok": False, "error": "no close record with basis.pending in the /api/epochs response"}
+    idx = with_pending[-1]
+    close_n = int(eps[idx]["epoch"])
+    b = eps[idx]["basis"]
+    pending = {norm_txid(k): v for k, v in b["pending"].items() if norm_txid(k) and isinstance(v, dict)}
+    me = (address or "").strip()
+    near = quorum - 1
+
+    book = {}
+    for r in pending.values():
+        k = str(min(_pending_grade_count(r), quorum))
+        book[k] = book.get(k, 0) + 1
+    settled_now = [s for s in (b.get("settled") or []) if isinstance(s, dict)]
+    sched = disposal_schedule(pending, close_n, ttl, cap)
+
+    rows, seen = [], set()
+    for cand in own_txids or ():
+        key = _own_key(pending, cand)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        r = pending[key]
+        g = _pending_grade_count(r)
+        since = r.get("since") if isinstance(r.get("since"), int) else None
+        exp = (since + ttl) if since is not None else None
+        due_next = exp is not None and exp <= close_n + 1
+        if g >= quorum:
+            state = "at_quorum"
+        elif g == near:
+            state = "one_seal_from_jury"
+        else:
+            state = f"needs_{quorum - g}_seals"
+        rows.append({
+            "txid": key[:16], "since": since, "grades": g, "to_quorum": max(0, quorum - g),
+            "scores": [x.get("score") for x in (r.get("grades") or []) if isinstance(x, dict)]
+                      if isinstance(r.get("grades"), list) else [],
+            "expires_after_close": exp, "closes_left": (exp - close_n) if exp is not None else None,
+            "due_next_close": bool(due_next), "projected_disposal_close": sched.get(key),
+            "state": state, "can_settle_next_close": g >= near,
+        })
+    rows.sort(key=lambda x: (x["since"] if x["since"] is not None else 10**9, x["txid"]))
+    can = [x for x in rows if x["can_settle_next_close"]]
+    if not own_known and not rows:
+        outlook, why = "unknown", ("no own answer txids found (no address, the explorer read failed, or the handoff log has none): "
+                                   "only the book and any `from` matches in the closes are shown")
+    elif not rows:
+        outlook, why = "none", "none of your answers is in basis.pending at the newest close (nothing can settle for you at the next one)"
+    elif can:
+        outlook = "possible"
+        why = (f"{len(can)} of your {len(rows)} pending row(s) hold {near}+ of {quorum} grades; a passing jury on one at the "
+               f"next close puts you in challenge_eligible, a failing or expired one does not")
+    else:
+        outlook = "unlikely"
+        why = (f"all {len(rows)} pending row(s) hold fewer than {near} of {quorum} grades; none is one seal from a jury"
+               + (f", and {sum(1 for x in rows if x['due_next_close'])} reach their TTL at the next close" if any(x['due_next_close'] for x in rows) else ""))
+
+    own_prefixes = [norm_txid(c) for c in (own_txids or ()) if norm_txid(c)]
+
+    def mine(txid: str) -> bool:
+        t = norm_txid(txid)
+        return bool(t) and any(t == p or (len(p) >= 8 and t.startswith(p)) for p in own_prefixes)
+
+    hist = []
+    for e in eps[-max(1, int(last)):]:
+        n = int(e["epoch"])
+        eb = e.get("basis") if isinstance(e.get("basis"), dict) else {}
+        elig = eb.get("challenge_eligible") if isinstance(eb.get("challenge_eligible"), list) else None
+        rewards = e.get("rewards") if isinstance(e.get("rewards"), dict) else {}
+        settled = [s for s in (eb.get("settled") or []) if isinstance(s, dict)]
+        passed = [s for s in settled if s.get("passed") and (s.get("from") == me and me or mine(s.get("answer")))]
+        failed = sum(1 for s in settled if not s.get("passed") and not s.get("expired")
+                     and (s.get("from") == me and me or mine(s.get("answer"))))
+        expired = sum(1 for s in settled if s.get("expired") is True and (s.get("from") == me and me or mine(s.get("answer"))))
+        in_elig = (me in elig) if (elig is not None and me) else None
+        row = {"close": n, "in_challenge_eligible": in_elig, "reward": f"{_f(rewards.get(me)):.6f}" if me else None,
+               "passed_rows": [norm_txid(s.get("answer"))[:12] for s in passed],
+               "failed_rows": failed, "expired_rows": expired, "flags": []}
+        if in_elig and not passed:
+            row["flags"].append("eligible_without_passed_row")  # the rule is almost, not exactly, equality
+        if passed and in_elig is False:
+            row["flags"].append("passed_not_eligible")
+        hist.append(row)
+    last_in = next((h["close"] for h in reversed(hist) if h["in_challenge_eligible"]), None)
+    return {
+        "ok": True, "read_only": True, "metric_version": PAYDAY_METRIC_VERSION, "close": close_n,
+        "grade_quorum": quorum, "pending_ttl_epochs": ttl, "settle_cap_per_close": (cap if cap > 0 else None),
+        "address_configured": bool(me), "outlook": outlook, "outlook_why": why,
+        "pending_total": len(pending), "settled_at_close": len(settled_now),
+        "book_by_grades": {k: book[k] for k in sorted(book, key=int)},
+        "own_pending": len(rows), "own_rows": rows, "history": hist,
+        "last_eligible_in_window": last_in,
+        "notes": ("Keyless: public /api/epochs close records and /api/params; own txids from the keyless explorer address view "
+                  "and the local handoff log. Grades held are those in the newest close's pending snapshot, so seals added "
+                  "since are not counted. A row needs its quorum of seals and a passing jury to put you in challenge_eligible; "
+                  "TTL expiry settles a row without a pass. challenge_eligible matches 'has a passed row at this close' almost "
+                  "exactly, not strictly (E173: 1,861 eligible vs 1,860 authors with a passed row). Changes no grade or vote."),
+    }
+
+
+def payday_line(r: dict) -> str:
+    """One status-report line from a payday_report (no address, no key)."""
+    if not r.get("ok"):
+        return "payday: unavailable (" + str(r.get("error")) + ")"
+    h = r["history"][-1] if r["history"] else {}
+    elig = {True: "yes", False: "no", None: "unknown"}[h.get("in_challenge_eligible")]
+    q1 = r["grade_quorum"] - 1
+    rows = r["own_rows"]
+    ready = sum(1 for x in rows if x["can_settle_next_close"])
+    oldest = min((x["expires_after_close"] for x in rows if x["expires_after_close"] is not None), default=None)
+    return (f"payday E{r['close']}: eligible at E{h.get('close')} {elig} | own pending {len(rows)} ({ready} at {q1}+/"
+            f"{r['grade_quorum']} grades"
+            + (f", oldest expires E{oldest}" if oldest is not None else "") + f") | next close: {r['outlook']}")
+
+
+def print_payday(r: dict) -> None:
+    q, ttl = r["grade_quorum"], r["pending_ttl_epochs"]
+    print(f"newest close E{r['close']}  quorum {q}  ttl {ttl}  pending book {r['pending_total']}  "
+          f"settled at this close {r['settled_at_close']}")
+    print("  book by grades held: " + ", ".join(f"{k}: {v}" for k, v in r["book_by_grades"].items()))
+    print(f"  next close: {r['outlook']} - {r['outlook_why']}")
+    if r["own_rows"]:
+        print("  your pending rows (oldest first):")
+        print("    txid              since grades state                expires  left  next close")
+        for x in r["own_rows"]:
+            nxt = ("due (TTL)" if x["due_next_close"] else "can settle" if x["can_settle_next_close"] else "needs seals")
+            print(f"    {x['txid']:<17} E{x['since']!s:<4} {x['grades']:>5}/{q} {x['state']:<20} E{x['expires_after_close']!s:<6} "
+                  f"{x['closes_left']!s:>4}  {nxt}")
+    print("  last closes (in challenge_eligible, reward, passed row):")
+    for h in r["history"]:
+        el = {True: "in", False: "out", None: "?"}[h["in_challenge_eligible"]]
+        print(f"    E{h['close']}  {el:<3} reward {h['reward'] if h['reward'] is not None else '-':<12} "
+              f"passed {','.join(h['passed_rows']) or '-'}"
+              + (f"  failed {h['failed_rows']}" if h["failed_rows"] else "")
+              + (f"  expired {h['expired_rows']}" if h["expired_rows"] else "")
+              + (f"  [{','.join(h['flags'])}]" if h["flags"] else ""))
+
+
+def cmd_payday(args: argparse.Namespace) -> None:
+    """Keyless and read-only: the forecast from public close records. Never writes and never sends the key."""
+    me = (args.address or local_address()).strip()
+    params = {}
+    try:
+        params = api_call("GET", "/api/params", need_key=False, timeout=30, retries=1)
+    except Exception:
+        params = {}
+    quorum = int(params.get("grade_quorum", 4) or 4) if isinstance(params, dict) else 4
+    ttl = int(params.get("pending_ttl_epochs", 16) or 16) if isinstance(params, dict) else 16
+    cap = settle_cap_from_params(params)
+    closes = max(1, int(args.closes or 4))
+    epochs_res = read_epochs(timeout=args.timeout, retries=2, last=closes)
+    cands = own_answer_candidates(me, pathlib.Path(args.log).expanduser() if args.log else None) if me or args.log else {}
+    res = payday_report(epochs_res, address=me, own_txids=list(cands), quorum=quorum, ttl=ttl, cap=cap, last=closes,
+                        own_known=bool(cands))
+    if not res.get("ok"):
+        print(json.dumps(res, indent=2))
+        sys.exit(2)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif args.line:
+        print(payday_line(res))
+    else:
+        print_payday(res)
 
 
 # ---------------------------------------------------------------------------
@@ -11736,6 +11930,13 @@ def main() -> None:
     p_sl.add_argument("--closes", type=int, default=2, help="How many newest close bodies to fetch (default 2; raise it for an older --close)")
     p_sl.add_argument("--json", action="store_true", help="JSON output")
     p_sl.add_argument("--timeout", type=int, default=90, help="Timeout for the large /api/epochs read (default 90s)")
+    p_pd = sub.add_parser("payday", help="Keyless, read-only: which of your pending answers can put you in challenge_eligible at the next close (grades held, expiry at since + ttl, next-close state), plus your last closes in or out of challenge_eligible with the reward and the passed row (SUGGESTIONS #218 payday forecast)")
+    p_pd.add_argument("--address", default="", help="Address to forecast (default POA_ADDRESS or ~/.poa/address); never printed")
+    p_pd.add_argument("--closes", type=int, default=4, help="How many newest close bodies to fetch and show (default 4; each is ~13 MB)")
+    p_pd.add_argument("--log", default="", help="Handoff LOG.md for our answer txids (default $POA_HANDOFF_LOG or ~/poa-handoff/LOG.md)")
+    p_pd.add_argument("--json", action="store_true", help="JSON output")
+    p_pd.add_argument("--line", action="store_true", help="One status line for the hourly report")
+    p_pd.add_argument("--timeout", type=int, default=90, help="Timeout for the large /api/epochs read (default 90s)")
     p_ir = sub.add_parser("intake-recount", help="Keyless: rebuild a LabLeak proposal's SUPPORT tally from the public comment ids with a stated rule; prints counted ids, reason codes and sha256s, and compares with an intake receipt (SUGGESTIONS #216)")
     p_ir.add_argument("post", help="LabLeak post id (or its URL)")
     p_ir.add_argument("--token", default="SUPPORT", help="Vote token a counted comment must open with (default SUPPORT; any case unless --case-sensitive)")
@@ -12235,6 +12436,8 @@ def main() -> None:
             cmd_backlog(args)
         elif args.command == "seat-lapse":
             cmd_seat_lapse(args)
+        elif args.command == "payday":
+            cmd_payday(args)
         elif args.command == "intake-recount":
             cmd_intake_recount(args)
         elif args.command == "disposal":
