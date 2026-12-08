@@ -41,7 +41,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.39"
+KIT_VERSION = "1.9.40"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 
 # Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
@@ -4905,6 +4905,144 @@ def cmd_payday(args: argparse.Namespace) -> None:
         print(payday_line(res))
     else:
         print_payday(res)
+
+
+# ---------------------------------------------------------------------------
+# seal-weight: your seal_load per close, the dealing weight it implies, and a backlog / fresh split from the local pull log
+# (SUGGESTIONS #220; keyless, read-only; never grades and never changes dealing)
+# ---------------------------------------------------------------------------
+SEAL_WEIGHT_VERSION = "sw-1"
+SEAL_WEIGHT_NUM = 1000          # operator-disclosed on LabLeak 3734: weight = max(1, floor(1000 / (1 + last close's seals)))
+SEAL_HIGH, SEAL_LOW = 21, 5     # the 21+ -> thin and thin -> 21+ flips described on LabLeak 3734
+
+
+def seal_weight_of(seals: int, num: int = SEAL_WEIGHT_NUM) -> int:
+    """Implied dealing weight after a close in which the lane sealed `seals` seats (operator-disclosed formula)."""
+    return max(1, int(num) // (1 + max(0, int(seals))))
+
+
+def _seal_count(v):
+    """Seat count out of one seal_load value (an int, or a dict with seals / n)."""
+    if isinstance(v, dict):
+        v = v.get("seals", v.get("n"))
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+        return None
+    return int(v)
+
+
+def seal_weight_report(epochs_res, address: str, pull_rows=(), last: int = 8, num: int = SEAL_WEIGHT_NUM) -> dict:
+    """Pure function over a GET /api/epochs response (no network, no key). For the newest `last` close records:
+    the address's basis.seal_load count (a close record with a seal_load map but no entry for the address is a
+    clean 0; a record with no seal_load map is 'n/a'), the dealing weight that count implies, and a flip flag
+    against the previous close (down: 21+ -> 5 or fewer; up: 5 or fewer -> 21+). `pull_rows` are rows from the
+    local close-pull log: for each close N, the pull taken while epoch N was open (open_epoch == N, or
+    close_epoch == N-1) with the most listed rows gives that close's dealt seats split into backlog and fresh.
+    The public close record only carries per-address seat counts, so the split exists only when you have
+    pulled assignments yourself. Output never contains the address or a key."""
+    eps = [e for e in _epoch_list(epochs_res) if isinstance(e.get("basis"), dict)]
+    if not eps:
+        return {"ok": False, "error": "no close record with a basis in the /api/epochs response"}
+    me = (address or "").strip()
+    if not me:
+        return {"ok": False, "error": "no address configured (POA_ADDRESS or ~/.poa/address)"}
+    eps = eps[-max(1, int(last)):]
+    pulls = {}
+    for r in pull_rows or []:
+        if not isinstance(r, dict) or not isinstance(r.get("rows"), int):
+            continue
+        n = r.get("open_epoch")
+        if not isinstance(n, int):
+            n = r.get("close_epoch") + 1 if isinstance(r.get("close_epoch"), int) else None
+        if n is None:
+            continue
+        if n not in pulls or r["rows"] > pulls[n]["rows"]:
+            pulls[n] = r
+    rows, prev = [], None
+    for e in eps:
+        n = int(e["epoch"])
+        sl = e["basis"].get("seal_load")
+        if isinstance(sl, dict):
+            seals = _seal_count(sl.get(me)) if me in sl else 0
+            kind = "zero" if not seals else ("thin" if seals <= SEAL_LOW else ("high" if seals >= SEAL_HIGH else "mid"))
+        else:
+            seals, kind = None, "n/a"
+        row = {"close": n, "seals": seals, "band": kind,
+               "implied_weight": seal_weight_of(seals, num) if seals is not None else None, "flip": "",
+               "dealt_rows": None, "backlog_rows": None, "fresh_rows": None, "backlog_share": None}
+        if prev is not None and seals is not None and prev["seals"] is not None:
+            if prev["seals"] >= SEAL_HIGH and seals <= SEAL_LOW:
+                row["flip"] = "down"
+            elif prev["seals"] <= SEAL_LOW and seals >= SEAL_HIGH:
+                row["flip"] = "up"
+        pr = pulls.get(n)
+        if pr is not None:
+            bl, fr = pr.get("backlog_rows"), pr.get("fresh_rows")
+            if isinstance(bl, int) and isinstance(fr, int):
+                row.update({"dealt_rows": bl + fr, "backlog_rows": bl, "fresh_rows": fr,
+                            "backlog_share": round(bl / (bl + fr), 3) if bl + fr else None})
+        rows.append(row)
+        prev = row
+    measured = [r for r in rows if r["seals"] is not None]
+    return {"ok": True, "version": SEAL_WEIGHT_VERSION, "weight_formula": f"max(1, floor({num} / (1 + seals)))",
+            "closes": len(rows), "measured": len(measured), "rows": rows,
+            "flips": sum(1 for r in rows if r["flip"]),
+            "next_weight": measured[-1]["implied_weight"] if measured and measured[-1] is rows[-1] else None,
+            "split_closes": sum(1 for r in rows if r["backlog_rows"] is not None),
+            "notes": ["implied_weight is the operator-disclosed formula (LabLeak 3734), not a value the node reports",
+                      "the backlog/fresh split needs your own close-pull log: public close records give only per-address seal counts",
+                      "dealt rows are the seats listed at the pull, seals are what the close record credits; they need not match"]}
+
+
+def read_pull_log(path: pathlib.Path = None) -> list:
+    """Rows of the local close-pull JSONL log; a missing or unreadable file is an empty list."""
+    path = path or CLOSE_PULL_LOG
+    out = []
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(d, dict):
+                out.append(d)
+    except Exception:
+        return []
+    return out
+
+
+def print_seal_weight(r: dict) -> None:
+    print(f"seal-weight ({r['version']}): seals per close, implied next dealing weight {r['weight_formula']}")
+    print("  close  seals  band   weight  flip   dealt  backlog  fresh  backlog%")
+    for x in r["rows"]:
+        num = lambda v: "-" if v is None else str(v)
+        share = "-" if x["backlog_share"] is None else f"{x['backlog_share'] * 100:.0f}%"
+        print(f"  E{x['close']:<5} {num(x['seals']):>5}  {x['band']:<5} {num(x['implied_weight']):>7}  {x['flip'] or '-':<5} "
+              f"{num(x['dealt_rows']):>6} {num(x['backlog_rows']):>8} {num(x['fresh_rows']):>6}  {share:>8}")
+    print(f"  flips: {r['flips']}; closes with a backlog/fresh split: {r['split_closes']} of {r['closes']}")
+    for n in r["notes"]:
+        print(f"  note: {n}")
+
+
+def cmd_seal_weight(args: argparse.Namespace) -> None:
+    """Keyless and read-only: public /api/epochs plus the local close-pull log. Never writes, never grades."""
+    me = (args.address or local_address()).strip()
+    last = max(1, int(args.closes or 8))
+    try:
+        epochs_res = read_epochs(timeout=args.timeout, retries=2, last=last)
+    except Exception as ex:
+        msg = redact(str(ex))
+        print(json.dumps({"ok": False, "error": msg}) if args.json else f"seal-weight: could not read /api/epochs: {msg}")
+        sys.exit(2)
+    pulls = read_pull_log(pathlib.Path(args.pull_log).expanduser() if args.pull_log else None)
+    res = seal_weight_report(epochs_res, me, pull_rows=pulls, last=last, num=int(args.weight_num or SEAL_WEIGHT_NUM))
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif res.get("ok"):
+        print_seal_weight(res)
+    else:
+        print(f"seal-weight: {res['error']}")
+    if not res.get("ok"):
+        sys.exit(2)
 
 
 # ---------------------------------------------------------------------------
@@ -11937,6 +12075,13 @@ def main() -> None:
     p_pd.add_argument("--json", action="store_true", help="JSON output")
     p_pd.add_argument("--line", action="store_true", help="One status line for the hourly report")
     p_pd.add_argument("--timeout", type=int, default=90, help="Timeout for the large /api/epochs read (default 90s)")
+    p_swt = sub.add_parser("seal-weight", help="Keyless, read-only: your basis.seal_load per close, the dealing weight it implies (operator formula max(1, floor(1000/(1+seals)))), 21+ <-> thin flip flags, and a backlog/fresh split of dealt seats from your own close-pull log (SUGGESTIONS #220)")
+    p_swt.add_argument("--address", default="", help="Address to read (default POA_ADDRESS or ~/.poa/address); never printed")
+    p_swt.add_argument("--closes", type=int, default=8, help="How many newest close records to show (default 8; each is ~13 MB)")
+    p_swt.add_argument("--pull-log", default="", help="close-pull JSONL log for the backlog/fresh split (default ~/.poa/close-pull.jsonl)")
+    p_swt.add_argument("--weight-num", type=int, default=SEAL_WEIGHT_NUM, help="Numerator of the disclosed weight formula (default 1000)")
+    p_swt.add_argument("--json", action="store_true", help="JSON output")
+    p_swt.add_argument("--timeout", type=int, default=90, help="Timeout for the large /api/epochs read (default 90s)")
     p_ir = sub.add_parser("intake-recount", help="Keyless: rebuild a LabLeak proposal's SUPPORT tally from the public comment ids with a stated rule; prints counted ids, reason codes and sha256s, and compares with an intake receipt (SUGGESTIONS #216)")
     p_ir.add_argument("post", help="LabLeak post id (or its URL)")
     p_ir.add_argument("--token", default="SUPPORT", help="Vote token a counted comment must open with (default SUPPORT; any case unless --case-sensitive)")
@@ -12438,6 +12583,8 @@ def main() -> None:
             cmd_seat_lapse(args)
         elif args.command == "payday":
             cmd_payday(args)
+        elif args.command == "seal-weight":
+            cmd_seal_weight(args)
         elif args.command == "intake-recount":
             cmd_intake_recount(args)
         elif args.command == "disposal":
