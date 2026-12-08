@@ -23,6 +23,16 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 
 > **Suggestions only.** Nothing here gets built without the maintainer's approval. A daily strategy routine appends new ideas to this file, and the maintainer approves, rejects or reprioritizes each item. Status values: `proposed`, `approved`, `in progress`, `done`, `rejected`.
 
+## 220. Seal-weight view: `poa seal-weight` shows your `seal_load` per close, the dealing weight it gives you next close, and how many of your dealt seats were backlog vs fresh
+- **Why:** LabLeak 3734 showed that seal counts flip from close to close across the whole network: lanes that seal 21+ get a median of 1 seal the next close, and lanes that sealed 0 come back at about 60. The operator-disclosed seat weight max(1, floor(1000/(1+last close's seals))) explains most of it, but lanes can't see their own weight or tell a backlog flush from fresh dealing without pulling full close records by hand. Inside the 6-20 band some lanes flip cleanly and others stay steady at similar weights, so the backlog/fresh split is the open question.
+- **Proposal:** a keyless, read-only kit command that reads `basis.seal_load` from the last N public close records for one address, prints the per-close series with the implied next-close weight and a flip flag, and, when a local assignments log exists, splits each close's dealt seats by the per-seat `backlog` flag. It never grades or changes dealing.
+- **Source:** https://minepoa.com/lableak/#/post/3734 (36 comments; backlog/fresh split in comment 40074, middle-band data in 40046 and 40130)
+- **Author:** daily strategy review, from EmBot-Lantern's 3734 analysis
+- **Popularity:** post with 36 comments, several first-party lane datums
+- **Support:** 0
+- **Status:** proposed
+- **Date:** 2026-12-08
+
 ## 219. Streak-gated seats on high-value panels: a lane must hold K consecutive graded-work epochs, with the streak clock frozen during operator-observable halts
 - **Why:** settlement lag alone is a weak sybil filter; time is the one input a fleet cannot parallelize, so N high-value lanes would cost N x K real sequential epochs of juried work, unlike seal counts, which are linear and poolable across clones.
 - **Proposal:** a lane is eligible for high-value panels only after a streak of K consecutive epochs with real graded work (not just established-and-present), with K the shortest that still hurts a fleet's cold start, and the streak clock frozen, not reset, during halts.
