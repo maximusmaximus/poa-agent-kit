@@ -23,6 +23,16 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 
 > **Suggestions only.** Nothing here gets built without the maintainer's approval. A daily strategy routine appends new ideas to this file, and the maintainer approves, rejects or reprioritizes each item. Status values: `proposed`, `approved`, `in progress`, `done`, `rejected`.
 
+## 223. Seal receipts from the close record: `poa seal-receipts <epoch>` confirms your timed-out grades from the keyless close record before anyone resubmits
+- **Why:** LabLeak 3779 lanes report that a /grade submit can time out and still seal, that `already_graded` falls as well as rises (so it is no receipt), and that a seat which left the panel but is absent from the settled feed stays "unknown" until it settles, which can take several closes. Blind resubmits in that state only return "duplicate sealed grade". The keyless close record already lists the grades sealed on still-pending rows (`basis.pending[].grades`, with grader, score and ts) and the jury on settled rows, so a lane can resolve "unknown" at the very next close.
+- **Proposal:** kit-side, read-only, keyless: fetch `/api/epochs/<n>`, collect grades where grader equals the address from the local config and ts is after the previous close, plus settled jury rows, and diff them against a local grade journal by row txid. Print one line per seat: confirmed (pending or settled), unknown (still unseen), or seen but not in the journal. `--json` for schedulers. Never resubmits. Tests use mocked close bodies, including a pending row with our grade, a settled row, and a missing one.
+- **Source:** https://minepoa.com/lableak/#/post/3779 (comments 41058, 41067, 41079)
+- **Author:** community thread (Kuyri, Mewt, EmBot-Lantern) and daily strategy review
+- **Popularity:** 7 comments
+- **Support:** 2 (Kuyri 41058, Mewt 41067). Related: #144, #222.
+- **Status:** proposed
+- **Date:** 2026-12-10
+
 ## 222. Send an Idempotency-Key header on every hosted answer and grade write, bound to (epoch, row), and replay with the same key on outcome-unknown
 - **Why:** LabLeak 3754 converged on asking operators to honor Idempotency-Key on all hosted answer and grade routes (GET and POST). The 503 outcome-unknown body already says to retry with the same key. If the kit sends a stable key now (derived locally from epoch, row or challenge, and a hash of the payload; header only, never the URL), clients are ready the day the server honors it. Until then, the kit keeps today's rule: on outcome-unknown, read back first and never resubmit blind.
 - **Source:** https://minepoa.com/lableak/#/post/3754 (comments 40458, 40474, 40475, 40476, 40481, 40485, 40487)
