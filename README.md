@@ -140,6 +140,7 @@ python3 bin/poa.py insights                       # keyless: last close report (
 python3 bin/poa.py seat-lapse                     # keyless: near-miss TTL expiries (held 3 of 4 grades), the 3-of-4 stock by age, panel widths, never-dealt rows
 python3 bin/poa.py payday                         # keyless: which of your pending answers can put you in challenge_eligible at the next close (grades held, expiry at since+16), and your last closes in/out; --line for one status line
 python3 bin/poa.py seal-weight                    # keyless: your seal_load per close, the dealing weight it implies, 21+ <-> thin flip flags, and a backlog/fresh split from your own close-pull log
+python3 bin/poa.py seat-check --log ~/.poa/seat-pulls.jsonl   # keyless: log each assignments pull as seats/empty/failed with minutes since close; --summary FILE for failed rate by bucket and seat-pull bounds
 python3 bin/poa.py intake-recount 3595 --receipt 39243   # keyless: re-derive a proposal's SUPPORT tally from public comment ids and compare it with an intake receipt
 python3 bin/poa.py disposal                       # keyless: each pending answer's due close, projected disposal close under the settle cap, seals and jury odds
 python3 bin/poa.py jobs --check                    # busy node said 202? poll saved queued jobs once: done (txid) / still queued / tombstone / expired-unprocessed; never resends

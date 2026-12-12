@@ -41,7 +41,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.40"
+KIT_VERSION = "1.9.41"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 
 # Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
@@ -11859,13 +11859,136 @@ def seat_check(address: str, fetch_assignments=None, fetch_me=None, state_path: 
     return now
 
 
+SEAT_LOG_BUCKETS = ((0, 59), (60, 119), (120, 239), (240, 359))
+
+
+def seat_log_row(code, res, close_epoch, close_ts, now_ts, prev_row=None) -> dict:
+    """Pure: one JSONL row for a keyless /api/assignments/<addr>/ pull (SUGGESTIONS #227).
+
+    outcome is one of seats / empty / failed. A failed pull (non-200, timeout, unreadable body) keeps
+    total None, never 0, so missing data is never counted as a measured empty. minutes_since_close comes
+    from the keyless close time. tags: 'recovery' on the first good pull after a failed one, 'backlog' when
+    the listed seats carry mixed answer epochs or any backlog flag. Never contains the address."""
+    row = {"ts": _iso(now_ts), "http": code, "close_epoch": close_epoch,
+           "minutes_since_close": (round((now_ts - close_ts) / 60, 1) if close_ts is not None else None)}
+    if code != 200 or not isinstance(res, dict):
+        row.update({"outcome": "failed", "total": None, "already_graded": None, "seats": None, "tags": []})
+        return row
+    rows = [r for r in (res.get("assignments") or []) if isinstance(r, dict)]
+    seats = [{"answer_epoch": (r.get("answer_epoch") if r.get("answer_epoch") is not None else r.get("epoch")),
+              "seals_seen": r.get("seals_seen")} for r in rows]
+    tags = []
+    if prev_row is not None and prev_row.get("outcome") == "failed":
+        tags.append("recovery")
+    epochs = {s["answer_epoch"] for s in seats if s["answer_epoch"] is not None}
+    if rows and (len(epochs) > 1 or any(r.get("backlog") for r in rows)):
+        tags.append("backlog")
+    row.update({"outcome": "seats" if rows else "empty", "total": len(rows), "open_epoch": res.get("epoch"),
+                "already_graded": res.get("already_graded"), "seats": seats, "tags": tags})
+    return row
+
+
+def _seat_bucket(m):
+    if m is None or m < 0:
+        return "unknown"
+    for lo, hi in SEAT_LOG_BUCKETS:
+        if lo <= m <= hi:
+            return f"{lo}-{hi}"
+    return f"{SEAT_LOG_BUCKETS[-1][1] + 1}+"
+
+
+def seat_log_summary(rows) -> dict:
+    """Pure: failed rate and empty count by minutes-since-close bucket, plus seat-pull bounds.
+    lower bound treats every failed pull as truly empty; upper bound treats each as possibly holding seats."""
+    order = [f"{lo}-{hi}" for lo, hi in SEAT_LOG_BUCKETS] + [f"{SEAT_LOG_BUCKETS[-1][1] + 1}+", "unknown"]
+    b = {k: {"reads": 0, "seats": 0, "empty": 0, "failed": 0} for k in order}
+    recovery = backlog = recovery_backlog = 0
+    for r in rows:
+        if not isinstance(r, dict) or r.get("outcome") not in ("seats", "empty", "failed"):
+            continue
+        k = _seat_bucket(r.get("minutes_since_close"))
+        b[k]["reads"] += 1
+        b[k][r["outcome"]] += 1
+        tags = r.get("tags") or []
+        recovery += "recovery" in tags
+        backlog += "backlog" in tags
+        recovery_backlog += ("recovery" in tags and "backlog" in tags)
+    buckets = []
+    for k in order:
+        v = b[k]
+        if not v["reads"]:
+            continue
+        buckets.append(dict(bucket=k, **v, failed_rate=round(v["failed"] / v["reads"], 3)))
+    tot = {x: sum(v[x] for v in b.values()) for x in ("reads", "seats", "empty", "failed")}
+    return {"ok": tot["reads"] > 0, "read_only": True, **tot,
+            "failed_rate": round(tot["failed"] / tot["reads"], 3) if tot["reads"] else None,
+            "seat_pulls_bound": {"lower": tot["seats"], "upper": tot["seats"] + tot["failed"]},
+            "recovery_pulls": recovery, "backlog_pulls": backlog, "recovery_backlog_pulls": recovery_backlog,
+            "by_minutes_since_close": buckets,
+            "note": ("Counts pulls, not seats. A failed pull is missing data, never an empty: the lower bound counts it "
+                     "as empty, the upper as possibly holding seats. Recovery pulls tagged backlog are likely old seats "
+                     "becoming visible, not new dealing. A sealed seat still listed as open can't be seen from this keyless list.")}
+
+
+def _read_seat_log(path) -> list:
+    out = []
+    p = pathlib.Path(path)
+    if not p.exists():
+        return out
+    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            out.append(json.loads(line))
+        except Exception:
+            continue
+    return out
+
+
+def seat_log_append(path, code, res, fetch_epochs=None, clock=None) -> dict:
+    """Append one row to the JSONL seat pull log. The close time read is keyless; if it fails the row keeps
+    minutes_since_close None rather than guessing."""
+    fetch_epochs = fetch_epochs or (lambda: read_epochs(timeout=30, retries=1))
+    try:
+        ce, cts = newest_close(fetch_epochs())
+    except Exception:
+        ce, cts = None, None
+    prev = _read_seat_log(path)
+    row = seat_log_row(code, res, ce, cts, (clock or time.time)(), prev[-1] if prev else None)
+    p = pathlib.Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, sort_keys=True) + "\n")
+    return row
+
+
+
 def cmd_seat_check(args: argparse.Namespace) -> None:
+    if getattr(args, "summary", ""):
+        rows = _read_seat_log(args.summary)
+        rep = seat_log_summary(rows)
+        rep["log"] = str(args.summary)
+        print(json.dumps(rep, indent=2))
+        if not rep["ok"]:
+            sys.exit(2)
+        return
     address = args.address or local_address()
     if not address:
         print(json.dumps({"ok": False, "error": "no address configured (POA_ADDRESS or ~/.poa/address)"}))
         sys.exit(2)
     fetch_me = (lambda: api_call("GET", "/api/hosted/me", timeout=20, retries=1)) if args.keyed else None
-    r = seat_check(address, fetch_me=fetch_me)
+    fetch_assignments = None
+    if getattr(args, "log", ""):
+        seen = {}
+
+        def fetch_assignments():
+            seen["r"] = _keyless_assignments(address, timeout=20)
+            return seen["r"]
+    r = seat_check(address, fetch_assignments=fetch_assignments, fetch_me=fetch_me)
+    if getattr(args, "log", "") and "r" in seen:
+        lr = seat_log_append(args.log, *seen["r"])
+        r["logged"] = {k: lr.get(k) for k in ("outcome", "total", "minutes_since_close", "tags")}
     if args.quiet and r.get("ok") and not r.get("changed"):
         return
     print(json.dumps(r, indent=2))
@@ -11997,6 +12120,8 @@ def main() -> None:
     p_sc.add_argument("--address", default="", help="poa1... address (default $POA_ADDRESS or ~/.poa/address); never printed")
     p_sc.add_argument("--keyed", action="store_true", help="Also read /api/hosted/me (read-only) for the established flag")
     p_sc.add_argument("--quiet", action="store_true", help="Print nothing when nothing changed since the last run")
+    p_sc.add_argument("--log", default="", help="Append one JSONL row per pull (seats/empty/failed, total, already_graded, per-seat answer_epoch and seals_seen, minutes_since_close; never the address) (SUGGESTIONS #227)")
+    p_sc.add_argument("--summary", default="", metavar="LOG", help="Offline: failed rate and empty count by minutes-since-close bucket from a --log file, with lower/upper seat-pull bounds; no network")
 
     p_ans = sub.add_parser("answer", help="Submit epoch challenge answer from UTF-8 file")
     p_ans.add_argument("--epoch", type=int, default=None, help="Use the cached challenge for this epoch if live reads fail")
