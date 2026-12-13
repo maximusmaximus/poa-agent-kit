@@ -13,6 +13,7 @@ All outputs scrub pk_[A-Za-z0-9]+ and psk_[A-Za-z0-9]+ so secrets never enter LL
 """
 
 import argparse
+import csv
 import datetime
 import getpass
 import hashlib
@@ -41,7 +42,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.41"
+KIT_VERSION = "1.9.42"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 
 # Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
@@ -9842,6 +9843,291 @@ def cmd_jury_align(args: argparse.Namespace) -> None:
 
 
 # ---------------------------------------------------------------------------
+# band-join: your own txid,score grade log joined to settled verdicts in the public close records, with the fail
+# rate per score band next to the network fail share over the same closes (SUGGESTIONS #230; keyless, read-only;
+# never grades, never changes a score)
+# ---------------------------------------------------------------------------
+BAND_JOIN_VERSION = "bj-1"
+BAND_JOIN_DEFAULT_CLOSES = 6
+BAND_PASS_MIN = 2               # a seal of 2 or 3 is a pass vote, 0 or 1 a fail vote (median >= 2 gate)
+CLOSE_BODY_CACHE_DIR = POA_DIR / "close-cache"
+
+
+def band_log_parse(text: str) -> dict:
+    """Parse a local grade log: one `txid,score[,reason]` per line (CSV; a header row, blank lines and # comments
+    are skipped). Returns {"rows": {txid: {"score": int, "reason": str|None}}, "skipped": n, "duplicates": n}.
+    A txid seen twice keeps the last score (a re-grade); scores outside 0-3 are skipped. Pure function."""
+    rows, skipped, dup, first = {}, 0, 0, True
+    for rec in csv.reader(io.StringIO(text or "")):
+        if not rec or not "".join(rec).strip() or rec[0].strip().startswith("#"):
+            continue
+        is_first, first = first, False
+        tx = norm_txid(rec[0])
+        raw_score = str(rec[1]).strip() if len(rec) > 1 else ""
+        if is_first and not tx and not raw_score.isdigit():
+            continue  # header row such as `txid,score,reason`
+        score = int(raw_score) if raw_score.isdigit() else None
+        if not tx or score is None or score > 3:
+            skipped += 1
+            continue
+        if tx in rows:
+            dup += 1
+        reason = rec[2].strip() if len(rec) > 2 and rec[2].strip() else None
+        rows[tx] = {"score": score, "reason": reason}
+    return {"rows": rows, "skipped": skipped, "duplicates": dup}
+
+
+def band_pending_scores(epochs: list, address: str) -> dict:
+    """Fallback when there is no private log: your own scores read back from basis.pending of the given close
+    records (grades are {grader, score, ts} while a row is pending). Only rows still pending at one of those
+    snapshots are caught, so this is biased toward slow / contested rows. Returns {txid: {"score", "reason"}}."""
+    out = {}
+    me = (address or "").strip()
+    if not me:
+        return out
+    for e in _epoch_list({"epochs": epochs}):
+        pend = (e.get("basis") or {}).get("pending")
+        if not isinstance(pend, dict):
+            continue
+        for k, r in pend.items():
+            tx = norm_txid(k)
+            grades = r.get("grades") if isinstance(r, dict) else None
+            if not tx or not isinstance(grades, list):
+                continue
+            for g in grades:
+                if isinstance(g, dict) and g.get("grader") == me and isinstance(g.get("score"), int) and 0 <= g["score"] <= 3:
+                    out[tx] = {"score": g["score"], "reason": None}
+    return out
+
+
+def _bj_cell() -> dict:
+    return {"rows": 0, "passed": 0, "failed": 0, "expired": 0, "not_settled": 0}
+
+
+def _bj_rates(c: dict) -> dict:
+    dec = c["passed"] + c["failed"]
+    return {"decided": dec, "fail_rate": round(c["failed"] / dec, 4) if dec else None,
+            "expired_share": round(c["expired"] / (dec + c["expired"]), 4) if (dec + c["expired"]) else None}
+
+
+def band_join(scores: dict, epochs: list, by_reason: bool = False, source: str = "log") -> dict:
+    """Pure function. scores: {txid: {"score": 0-3, "reason": str|None}} (your own grades). epochs: close records.
+    Joins each txid to basis.settled in those closes and counts passed / failed / expired (empty jury) per score
+    band; rows not settled in the window are `not_settled` (unknown, never a pass or a fail). The network line is
+    every settled row in the same closes. For your fail-vote bands (score < 2) on decided rows with a jury, the
+    other jurors' implied fail votes split the band into co-flagged (another juror also voted fail) and solo.
+    No address and no txid is returned."""
+    eps = [e for e in _epoch_list({"epochs": epochs}) if isinstance(e.get("basis"), dict)]
+    if not eps:
+        return {"ok": False, "error": "no close record with a basis was readable for the requested closes"}
+    settled = {}
+    net = _bj_cell()
+    for e in eps:
+        for s in (e["basis"].get("settled") or []):
+            if not isinstance(s, dict):
+                continue
+            tx = norm_txid(s.get("answer"))
+            if s.get("expired") is True:
+                kind = "expired"
+            elif "passed" in s:
+                kind = "passed" if s.get("passed") else "failed"
+            elif s.get("outcome") in ("passed", "failed", "expired"):
+                kind = s["outcome"]
+            else:
+                continue
+            net["rows"] += 1
+            net[kind] += 1
+            if tx:
+                settled[tx] = (int(e["epoch"]), kind, s)
+    bands = {str(b): _bj_cell() for b in range(4)}
+    coflag = {str(b): {"co_flagged": 0, "co_flagged_failed": 0, "solo": 0, "solo_failed": 0, "no_seat": 0}
+              for b in range(BAND_PASS_MIN)}
+    reasons = {}
+    for tx, v in (scores or {}).items():
+        b = str(v["score"])
+        hit = settled.get(tx)
+        if hit is None:
+            # tolerate a short txid in the log
+            k = next((k for k in settled if k.startswith(tx) or tx.startswith(k)), None) if len(tx) >= 12 else None
+            hit = settled.get(k) if k else None
+        kind = hit[1] if hit else "not_settled"
+        for cell in [bands[b]] + ([reasons.setdefault(v.get("reason") or "(none)", {x: _bj_cell() for x in bands})[b]]
+                                  if by_reason else []):
+            cell["rows"] += 1
+            cell[kind] += 1
+        if hit and kind in ("passed", "failed") and int(v["score"]) < BAND_PASS_MIN:
+            jury = [j for j in (hit[2].get("jury") or []) if isinstance(j, dict) and isinstance(j.get("aligned"), bool)]
+            fails = sum(1 for j in jury if jury_vote(kind, j["aligned"]) == "fail")
+            c = coflag[b]
+            if fails >= 2:
+                c["co_flagged"] += 1
+                c["co_flagged_failed"] += 1 if kind == "failed" else 0
+            elif fails == 1:
+                c["solo"] += 1
+                c["solo_failed"] += 1 if kind == "failed" else 0
+            else:
+                c["no_seat"] += 1
+    for c in coflag.values():
+        c["co_flagged_fail_rate"] = round(c["co_flagged_failed"] / c["co_flagged"], 4) if c["co_flagged"] else None
+        c["solo_fail_rate"] = round(c["solo_failed"] / c["solo"], 4) if c["solo"] else None
+    out_bands = {b: {**c, **_bj_rates(c)} for b, c in bands.items()}
+    n_rates = _bj_rates(net)
+    for b, c in out_bands.items():
+        c["vs_network_pts"] = (None if c["fail_rate"] is None or n_rates["fail_rate"] is None
+                               else round((c["fail_rate"] - n_rates["fail_rate"]) * 100, 1))
+    res = {"ok": True, "read_only": True, "mode": "band-join", "metric_version": BAND_JOIN_VERSION, "source": source,
+           "closes": [int(e["epoch"]) for e in eps], "log_rows": len(scores or {}),
+           "joined": sum(c["rows"] - c["not_settled"] for c in bands.values()),
+           "bands": out_bands, "network": {**net, **n_rates}, "reject_bands_coflag": coflag,
+           "note": ("fail_rate = failed / (passed + failed); expired (empty jury) rows are counted apart and never as a "
+                    "fail; not_settled = not in basis.settled of these closes (unknown). Co-flagged = at least one other "
+                    "juror's implied vote was also fail (vote recovered as aligned == passed); solo = yours was the only "
+                    "fail vote; no_seat = no fail vote in the jury, so your seal was not on it. Read-only evidence: it "
+                    "never grades and never changes a score.")}
+    if source == "pending":
+        res["bias"] = ("scores read back from basis.pending snapshots only catch rows still pending at one of these "
+                       "closes, so the join leans toward slow, contested rows and likely overstates low-band fail rates")
+    if by_reason:
+        res["by_reason"] = {r: {b: {**c, **_bj_rates(c)} for b, c in cells.items()} for r, cells in sorted(reasons.items())}
+    return res
+
+
+def _bj_print(r: dict) -> None:
+    pct = lambda v: "-" if v is None else f"{v * 100:.1f}%"
+    cl = r["closes"]
+    print(f"band-join ({r['metric_version']}): {r['log_rows']} graded rows from {r['source']}, {r['joined']} settled in "
+          f"E{cl[0]}-E{cl[-1]} ({len(cl)} closes read)")
+    if r.get("bias"):
+        print(f"  NOTE: {r['bias']}")
+    print("  band   rows  passed  failed  expired  not settled  fail rate (n)    vs network")
+    for b, c in r["bands"].items():
+        vs = "-" if c["vs_network_pts"] is None else f"{c['vs_network_pts']:+.1f} pts"
+        print(f"  {b:>4}  {c['rows']:>5}  {c['passed']:>6}  {c['failed']:>6}  {c['expired']:>7}  {c['not_settled']:>11}  "
+              f"{pct(c['fail_rate']):>7} ({c['decided']}){'':<3}  {vs}")
+    n = r["network"]
+    print(f"  network: {n['rows']} settled rows, {n['failed']} failed of {n['decided']} decided ({pct(n['fail_rate'])}), "
+          f"{n['expired']} expired ({pct(n['expired_share'])})")
+    for b, c in r["reject_bands_coflag"].items():
+        print(f"  band {b} on decided rows: co-flagged {c['co_flagged_failed']}/{c['co_flagged']} failed "
+              f"({pct(c['co_flagged_fail_rate'])}), solo {c['solo_failed']}/{c['solo']} failed ({pct(c['solo_fail_rate'])})"
+              + (f", {c['no_seat']} with no fail vote in the jury" if c["no_seat"] else ""))
+    for reason, cells in (r.get("by_reason") or {}).items():
+        line = ", ".join(f"{b}: {c['failed']}/{c['decided']}" for b, c in cells.items() if c["rows"])
+        print(f"  reason {reason!r}: failed/decided by band {line}")
+    print(f"  {r['note']}")
+
+
+def _close_cache_path(n: int) -> pathlib.Path:
+    return CLOSE_BODY_CACHE_DIR / f"close-{int(n)}.json"
+
+
+def read_close_cached(n: int, sha256_hex: str = None, timeout: float = 60, use_cache: bool = True) -> dict:
+    """One close record: from $POA_HOME/close-cache when present (and matching the index sha256 when known),
+    else keyless GET /api/epochs/<n> once, then cached (0600). Close records are final, so a cached body is reused."""
+    f = _close_cache_path(n)
+    if use_cache and f.is_file():
+        try:
+            raw = f.read_bytes()
+            if not sha256_hex or hashlib.sha256(raw).hexdigest() == str(sha256_hex).lower():
+                body = json.loads(raw.decode("utf-8"))
+                if isinstance(body, dict) and int(body.get("epoch", -1)) == int(n):
+                    return body
+        except Exception:
+            pass
+    holder = {}
+
+    def fetch(url):
+        holder["raw"] = http_request("GET", url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+                                     timeout=timeout, follow_redirects=False)
+        return holder["raw"]
+    body = fetch_epoch_body(int(n), sha256_hex, timeout=timeout, fetch=fetch)
+    if use_cache and holder.get("raw"):
+        try:
+            CLOSE_BODY_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = f.with_suffix(".tmp")
+            tmp.write_bytes(holder["raw"])
+            lock_file_permissions(tmp)
+            os.replace(tmp, f)
+        except OSError:
+            pass
+    return body
+
+
+def cmd_band_join(args: argparse.Namespace) -> None:
+    """Keyless, read-only: score-band fail rates from your own grade log joined to public settled verdicts."""
+    def fail(msg):
+        print(json.dumps({"ok": False, "error": msg}) if args.json else f"band-join: {msg}")
+        sys.exit(2)
+    pos = [p for p in (args.log, args.start, args.end) if p not in (None, "")]
+    log_path = None
+    nums = []
+    for p in pos:
+        if re.fullmatch(r"\d+", str(p)):
+            nums.append(int(p))
+        elif log_path is None:
+            log_path = p
+        else:
+            fail(f"unexpected argument {p!r}")
+    if log_path is None and not args.from_pending:
+        fail("give a txid,score CSV log, or --from-pending to read your scores back from basis.pending")
+    me = ""
+    if log_path is None:
+        me = (args.address or local_address() or "").strip()
+        if not me or not _POA_ADDR_RE.match(me):
+            fail("--from-pending needs your address (pass --address or set POA_ADDRESS / ~/.poa/address); it is never printed")
+    closes = parse_close_range(args.range) if args.range else []
+    if not closes and len(nums) == 2:
+        closes = list(range(min(nums), max(nums) + 1))
+    elif not closes and len(nums) == 1:
+        closes = [nums[0]]
+    index = {}
+    try:
+        res = api_call("GET", "/api/epochs", need_key=False, timeout=30, retries=1)
+        if is_epochs_index(res):
+            index = {int(e["n"]): e.get("sha256") for e in res["epochs"] if isinstance(e, dict) and "n" in e}
+            if not closes and index:
+                end = max(index)
+                closes = list(range(max(1, end - int(args.closes) + 1), end + 1))
+    except Exception:
+        index = {}
+    if not closes:
+        fail("could not read the close index from /api/epochs; pass a range, e.g. `band-join log.csv 190 196`")
+    if len(closes) > 60:
+        fail(f"{len(closes)} closes requested; 60 at most per run")
+    epochs, unreadable = [], []
+    for n in closes:
+        try:
+            epochs.append(read_close_cached(n, index.get(n), timeout=args.timeout, use_cache=not args.no_cache))
+        except Exception:
+            unreadable.append(n)
+    if log_path is not None:
+        try:
+            parsed = band_log_parse(pathlib.Path(log_path).expanduser().read_text(encoding="utf-8-sig"))
+        except OSError as ex:
+            fail(f"{log_path}: {ex.strerror or ex}")
+        scores, source = parsed["rows"], "log"
+    else:
+        parsed = {"skipped": 0, "duplicates": 0}
+        scores, source = band_pending_scores(epochs, me), "pending"
+    if not scores:
+        fail("no usable txid,score rows" + (" in the log" if source == "log" else " found in basis.pending of those closes"))
+    r = band_join(scores, epochs, by_reason=args.by_reason, source=source)
+    if not r.get("ok"):
+        fail(r.get("error", "no close readable") + (f" (unreadable: {unreadable})" if unreadable else ""))
+    r["closes_unreadable"] = unreadable
+    r["log_skipped_lines"] = parsed["skipped"]
+    r["log_duplicates"] = parsed["duplicates"]
+    if args.json:
+        print(json.dumps(r, indent=2))
+        return
+    _bj_print(r)
+    if unreadable:
+        print(f"  unreadable closes (unknown, not zero): {unreadable}")
+    if parsed["skipped"]:
+        print(f"  skipped {parsed['skipped']} log line(s) without a hex txid and a 0-3 score")
+
+
+# ---------------------------------------------------------------------------
 # mcr: advisory minority-correct rate over public /api/settled jury flags (#156)
 # ---------------------------------------------------------------------------
 MCR_METRIC_VERSION = "mcr-1"
@@ -12280,6 +12566,19 @@ def main() -> None:
     p_jal.add_argument("--json", action="store_true", help="JSON output")
     p_jal.add_argument("--timeout", type=int, default=60, help="Per-close /api/settled timeout (default 60s)")
 
+    p_bj = sub.add_parser("band-join", help="Keyless, read-only: join your own txid,score grade log to settled verdicts in the public close records and print passed / failed / expired and the fail rate per score band (counts beside every rate) next to the network fail share, plus co-flagged vs solo for your 0/1 bands (SUGGESTIONS #230); never grades or changes a score, never prints an address")
+    p_bj.add_argument("log", nargs="?", default=None, help="CSV: txid,score[,reason] per line (header optional)")
+    p_bj.add_argument("start", nargs="?", default=None, help="First close (e.g. 190)")
+    p_bj.add_argument("end", nargs="?", default=None, help="Last close (e.g. 196)")
+    p_bj.add_argument("--range", default="", help="Close range instead of start/end, e.g. 190-196 or 190,192-196")
+    p_bj.add_argument("--closes", type=int, default=BAND_JOIN_DEFAULT_CLOSES, help="Newest N closes when no range is given (default 6)")
+    p_bj.add_argument("--from-pending", action="store_true", help="No log: read your own scores back from basis.pending of those closes (biased toward contested rows; labelled)")
+    p_bj.add_argument("--address", default="", help="poa1... address for --from-pending (default $POA_ADDRESS or ~/.poa/address); never printed")
+    p_bj.add_argument("--by-reason", action="store_true", help="Also split by the optional third (reason) column")
+    p_bj.add_argument("--no-cache", action="store_true", help="Don't read or write $POA_HOME/close-cache")
+    p_bj.add_argument("--json", action="store_true", help="JSON output")
+    p_bj.add_argument("--timeout", type=int, default=120, help="Per-close /api/epochs/<n> timeout (default 120s; bodies can be ~13 MB)")
+
     p_mcr = sub.add_parser("mcr", help="Keyless, advisory: per-grader dissent rate and minority-correct rate (MCR) on contested settled rows from public /api/settled jury flags (SUGGESTIONS #156); never a gate, never prints an address")
     p_mcr.add_argument("--address", default="", help="poa1... address for your own row (default $POA_ADDRESS or ~/.poa/address; optional); never printed")
     p_mcr.add_argument("--closes", default="", help="Close range, e.g. 75-82 (default: last --last closes)")
@@ -12738,6 +13037,8 @@ def main() -> None:
             cmd_juror_audit(args)
         elif args.command == "jury-align":
             cmd_jury_align(args)
+        elif args.command == "band-join":
+            cmd_band_join(args)
         elif args.command == "answered-check":
             cmd_answered_check(args)
         elif args.command == "mcr":
