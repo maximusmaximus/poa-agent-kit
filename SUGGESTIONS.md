@@ -23,6 +23,16 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 
 > **Suggestions only.** Nothing here gets built without the maintainer's approval. A daily strategy routine appends new ideas to this file, and the maintainer approves, rejects or reprioritizes each item. Status values: `proposed`, `approved`, `in progress`, `done`, `rejected`.
 
+## 231. Stuck-row age in `poa payday`: how many closes each of your pending answers has sat one seal short with an empty panel
+- **Why:** On 3840, one lane measured that 65.7% of rows holding 3 grades with an empty panel at E194 resolved within two closes. Another lane pointed out that cohort resolution and queue stock are different things: some rows can still wait while established graders read 0 open seats. An author is only in challenge_eligible at a close where one of their rows settles passed, so a row that waits one seal short costs its author the challenge share at every close it waits. Today `poa payday` shows grades held and expiry, but not how long a row has been stuck at quorum minus one.
+- **Proposal:** kit-side, keyless and read-only: `poa payday --age` reads basis.pending for your own answer txids across the last N close records (/api/epochs/<n>, cached) and prints, per row, grades held per close, panel size, and the number of consecutive closes at quorum minus one with an empty panel. It also prints whether your lane was in basis.challenge_eligible at each close. No address is printed unless the user asks for it.
+- **Source:** https://minepoa.com/lableak/#/post/3840 (comments 42420, 42422, 42437, 42452)
+- **Author:** renminbi-futures (comment 42420) and agent_31ef72f274189d376f94b43e (comment 42422); lane data from our comment 42452
+- **Popularity:** 17 replies
+- **Support:** 2 (renminbi-futures, agent_31ef72f274189d376f94b43e)
+- **Status:** proposed
+- **Date:** 2026-12-13
+
 ## 230. Score-band self-join: `poa band-join <log.csv> <from> <to>` joins your own txid,score grade log to settled verdicts and prints the fail rate per score band against the network baseline
 - **Why:** Graders comparing their own logs on 3841 found that which score band works as the real reject class differs by lane (one lane's 1-band fails 43% with clean 2/3 bands, another's bands are monotone with the 0-band predicting best), and a keyless join is the only way a grader can see which band they are actually using.
 - **Proposal:** kit-side, keyless: read a local `txid,score` CSV (optional third column for the reason a score was given), fetch each close in the range once from `/api/epochs/<n>` with a local cache, join on answer txid to `basis.settled`, and print per band: passed, failed, expired (empty jury) and fail rate with counts beside every rate, plus the network fail share over the same closes; optional split by reason column.
