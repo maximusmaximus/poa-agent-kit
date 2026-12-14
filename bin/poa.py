@@ -42,7 +42,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.42"
+KIT_VERSION = "1.9.43"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 
 # Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
@@ -10128,6 +10128,261 @@ def cmd_band_join(args: argparse.Namespace) -> None:
 
 
 # ---------------------------------------------------------------------------
+# answer-check: author-side self-similarity check (SUGGESTIONS #233). Compares a draft answer with your own
+# recent answers in the local answer log, using the measures graders cite (3-word shingle Jaccard and the
+# seed-masked 5-gram prior containment pc5-1), and explains one of your settled rows after it settles
+# (--postmortem: banked scores per close, final jury split, and the row's similarity to your priors at the
+# time). Local and read-only: it never submits, never grades, never prints an address, a key or a txid.
+# ---------------------------------------------------------------------------
+ANSWER_CHECK_VERSION = "ac-1"
+ANSWER_CHECK_DEFAULT_LAST = 30
+ANSWER_CHECK_WARN = PRIOR_CONTAINMENT_NEAR_COPY     # 0.80 containment: near-copy band graders cite
+ANSWER_CHECK_JACCARD_NOTE = 0.25                    # same template line check_answer_quality() uses
+ANSWER_CHECK_PM_WINDOW = 16                         # a pending row expires at since+16
+_AC_FIELD_RE = re.compile(r"^[a-z_]+=")
+
+
+def answer_log_rows(path=None) -> list:
+    """Rows of the local answer log (`ts<TAB>chain=..<TAB>epoch=N<TAB>words=a,b,c<TAB>answer`), file order.
+    Each: {"line_no", "epoch" (int|None), "words" [..], "text"}. Rows without answer text are skipped.
+    BOM-safe; returns [] when the file is missing."""
+    out = []
+    for i, line in enumerate(read_log_lines(path or ANSWERS_LOG), 1):
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        fields, text = {}, ""
+        for p in parts[1:]:
+            if _AC_FIELD_RE.match(p) and not text:
+                k, v = p.split("=", 1)
+                fields[k] = v.strip()
+            else:
+                text = p if not text else text + "\t" + p
+        text = text.strip()
+        if not text:
+            continue
+        ep = fields.get("epoch", "")
+        words = [w.strip() for w in fields.get("words", "").split(",") if w.strip()]
+        out.append({"line_no": i, "epoch": int(ep) if ep.isdigit() else None, "words": words, "text": text})
+    return out
+
+
+def answer_check(draft: str, priors: list, words: list = None, last: int = ANSWER_CHECK_DEFAULT_LAST) -> dict:
+    """Pure function. draft: answer text. priors: answer_log_rows() rows, oldest first; the newest `last` are used.
+    Returns the highest 3-shingle Jaccard and the highest seed-masked 5-gram prior containment (draft as base),
+    each with the matching prior epoch, the pc5-1 band, and warn=True at containment >= 0.80. No txid, no address."""
+    use = [p for p in (priors or []) if isinstance(p, dict) and p.get("text")]
+    if last and last > 0:
+        use = use[-int(last):]
+    cur = word_shingles(draft or "", 3)
+    j_best, j_ep = 0.0, None
+    per = []
+    for p in use:
+        ps = word_shingles(p["text"], 3)
+        u = len(cur | ps)
+        j = len(cur & ps) / u if u else 0.0
+        per.append({"epoch": p.get("epoch"), "jaccard": round(j, 3)})
+        if cur and j > j_best:
+            j_best, j_ep = j, p.get("epoch")
+    # pc5-1 containment, draft as base. Each prior is masked with its own seed words; the draft is masked with
+    # --words when given, else with that prior's words (so an unchanged resubmit reads 100%, not less).
+    best = None
+    for row, p in zip(per, use):
+        pw = p.get("words") or []
+        base = seed_masked_ngrams(draft or "", words or pw)
+        row["containment"] = round(ngram_containment(base, seed_masked_ngrams(p["text"], pw)), 3) if base else 0.0
+        if base and (best is None or row["containment"] > best["containment"]):
+            best = row
+    any_base = bool(seed_masked_ngrams(draft or "", words or []))
+    value = None if not use or (best is None and not any_base) else (best["containment"] if best else 0.0)
+    band = prior_containment_band(value, len(use))
+    m = best if (best and value) else {}
+    pc = {"band": band}
+    warn = value is not None and value >= ANSWER_CHECK_WARN
+    top = sorted(per, key=lambda r: (-r["containment"], -r["jaccard"]))[:3]
+    res = {"ok": True, "read_only": True, "mode": "answer-check", "metric_version": ANSWER_CHECK_VERSION,
+           "containment_metric": PRIOR_CONTAINMENT_METRIC_VERSION, "priors_n": len(use),
+           "draft_words": len(re.findall(r"[a-z0-9]+", (draft or "").lower())),
+           "jaccard_max": round(j_best, 3), "jaccard_epoch": j_ep,
+           "prior_containment_5": value, "containment_epoch": m.get("epoch"), "band": pc["band"],
+           "warn": warn, "top_matches": top}
+    notes = []
+    if warn:
+        notes.append(f"WARN: {value:.0%} of the draft's seed-masked 5-grams are in your E{m.get('epoch', '?')} answer "
+                     f"(>= {ANSWER_CHECK_WARN:.0%}: graders citing author_prior / near_copy may score this a 1, which acts as a fail vote)")
+    elif pc["band"] == "read_prior":
+        notes.append(f"partial reuse ({value:.0%}) of your E{m.get('epoch', '?')} answer; consider a new frame")
+    if j_best >= ANSWER_CHECK_JACCARD_NOTE:
+        notes.append(f"3-word shingle Jaccard {j_best:.0%} vs E{j_ep} (>= 25%: template-reuse line used by the pre-flight check)")
+    if pc["band"] == "no_prior":
+        notes.append("no prior answers in the local log to compare against")
+    if pc["band"] == "too_short":
+        notes.append("draft too short for 5-grams")
+    res["notes"] = notes
+    return res
+
+
+def _ac_print(r: dict) -> None:
+    v = r["prior_containment_5"]
+    print(f"answer-check ({r['metric_version']}): draft of {r['draft_words']} words vs your last {r['priors_n']} logged answer(s)")
+    print(f"  prior containment ({r['containment_metric']}, seed-masked 5-grams, draft as base): "
+          f"{'-' if v is None else f'{v:.0%}'}" + (f" vs E{r['containment_epoch']}" if r["containment_epoch"] is not None else "")
+          + f" -> {r['band']}")
+    print(f"  3-word shingle Jaccard: {r['jaccard_max']:.0%}" + (f" vs E{r['jaccard_epoch']}" if r["jaccard_epoch"] is not None else ""))
+    if r["top_matches"]:
+        print("  closest priors: " + ", ".join(f"E{t['epoch']} {t['containment']:.0%}/{t['jaccard']:.0%}" for t in r["top_matches"])
+              + " (containment/Jaccard)")
+    for n in r["notes"]:
+        print(f"  {n}")
+    if not r["warn"]:
+        print(f"  OK: below the {ANSWER_CHECK_WARN:.0%} near-copy line")
+    print("  Local and read-only: nothing is sent; this is a pre-submit signal, not a grade.")
+
+
+def answer_postmortem(epoch: int, closes: list, address: str, log_rows: list = None,
+                      last: int = ANSWER_CHECK_DEFAULT_LAST) -> dict:
+    """Pure function. epoch: the epoch you answered. closes: close records (any order). address: yours (never returned).
+    Finds your rows that were pending with since == epoch and settled with from == you, and returns per row the
+    banked scores per close (from basis.pending), the final outcome and jury split (votes recovered as
+    aligned == passed), and the answer's similarity to your earlier logged answers at the time."""
+    me = (address or "").strip()
+    eps = sorted((e for e in _epoch_list({"epochs": closes}) if isinstance(e.get("basis"), dict)), key=lambda e: int(e["epoch"]))
+    if not eps:
+        return {"ok": False, "error": "no close record with a basis was readable for the window"}
+    banked, settled, unconfirmed = {}, {}, 0
+    for e in eps:
+        n = int(e["epoch"])
+        pend = e["basis"].get("pending")
+        for k, r in (pend.items() if isinstance(pend, dict) else []):
+            if not isinstance(r, dict) or r.get("since") != epoch:
+                continue
+            tx = norm_txid(k)
+            gr = sorted((g for g in (r.get("grades") or []) if isinstance(g, dict) and isinstance(g.get("score"), int)),
+                        key=lambda g: g.get("ts") or 0)
+            banked.setdefault(tx, []).append({"close": n, "scores": [g["score"] for g in gr]})
+        for s in (e["basis"].get("settled") or []):
+            if isinstance(s, dict) and me and s.get("from") == me:
+                settled.setdefault(norm_txid(s.get("answer")), (n, s))
+    rows = []
+    for tx, (n, s) in sorted(settled.items(), key=lambda kv: kv[1][0]):
+        if tx not in banked:
+            unconfirmed += 1
+            continue
+        kind = "expired" if s.get("expired") is True else ("passed" if s.get("passed") else "failed")
+        votes = [jury_vote(kind, j.get("aligned")) for j in (s.get("jury") or []) if isinstance(j, dict)]
+        rows.append({"settled_close": n, "outcome": kind, "jury_size": len(votes),
+                     "fail_votes": votes.count("fail"), "pass_votes": votes.count("pass"),
+                     "banked": banked[tx]})
+    sim = None
+    lr = [r for r in (log_rows or []) if isinstance(r, dict)]
+    idx = max((i for i, r in enumerate(lr) if r.get("epoch") == epoch), default=None)
+    if idx is not None:
+        sim = answer_check(lr[idx]["text"], lr[:idx], words=lr[idx].get("words"), last=last)
+        sim = {k: sim[k] for k in ("priors_n", "jaccard_max", "jaccard_epoch", "prior_containment_5",
+                                   "containment_epoch", "band", "warn", "notes")}
+    return {"ok": True, "read_only": True, "mode": "answer-check-postmortem", "metric_version": ANSWER_CHECK_VERSION,
+            "epoch": epoch, "closes": [int(e["epoch"]) for e in eps], "rows": rows,
+            "own_settled_unconfirmed": unconfirmed, "similarity": sim,
+            "similarity_note": None if sim else f"no E{epoch} answer text in the local answer log; similarity not computed",
+            "note": ("banked = your row's grades in basis.pending of each close (scores only, in seal order); jury split "
+                     "recovered as aligned == passed; expired = empty jury, not a fail. A row that settled without ever "
+                     "being pending in these closes cannot be tied to the epoch and is counted as unconfirmed. "
+                     "Read-only: never grades, never prints an address, a key or a txid.")}
+
+
+def _ac_pm_print(r: dict) -> None:
+    cl = r["closes"]
+    print(f"answer-check --postmortem E{r['epoch']} ({r['metric_version']}): closes E{cl[0]}-E{cl[-1]} read")
+    if not r["rows"]:
+        print(f"  no settled row of yours with since = E{r['epoch']} in these closes (still pending, expired out of the window, or not yours)")
+    for i, x in enumerate(r["rows"], 1):
+        split = f"{x['fail_votes']} fail / {x['pass_votes']} pass" if x["jury_size"] else "empty jury"
+        print(f"  row {i}: {x['outcome'].upper()} at close E{x['settled_close']}, jury {split}")
+        for b in x["banked"]:
+            print(f"    banked at E{b['close']}: {', '.join(str(s) for s in b['scores']) or '-'}")
+    if r["own_settled_unconfirmed"]:
+        print(f"  {r['own_settled_unconfirmed']} other settled row(s) of yours in the window not tied to E{r['epoch']}")
+    s = r["similarity"]
+    if s:
+        v = s["prior_containment_5"]
+        print(f"  similarity at the time vs your {s['priors_n']} earlier logged answer(s): containment "
+              f"{'-' if v is None else f'{v:.0%}'}" + (f" (E{s['containment_epoch']})" if s["containment_epoch"] is not None else "")
+              + f" -> {s['band']}; Jaccard {s['jaccard_max']:.0%}" + (f" (E{s['jaccard_epoch']})" if s["jaccard_epoch"] is not None else ""))
+        for n in s["notes"]:
+            print(f"    {n}")
+    else:
+        print(f"  {r['similarity_note']}")
+    print(f"  {r['note']}")
+
+
+def cmd_answer_check(args: argparse.Namespace) -> None:
+    """Local, read-only: draft vs your own logged answers, or --postmortem EPOCH from keyless close records."""
+    def fail(msg):
+        print(json.dumps({"ok": False, "error": msg}) if args.json else f"answer-check: {msg}")
+        sys.exit(2)
+    log_path = pathlib.Path(args.log).expanduser() if args.log else ANSWERS_LOG
+    log_rows = answer_log_rows(log_path)
+    if args.postmortem is None:
+        if not args.draft:
+            fail("give a draft file (or - for stdin), or --postmortem EPOCH")
+        try:
+            draft = sys.stdin.read() if args.draft == "-" else pathlib.Path(args.draft).expanduser().read_text(encoding="utf-8-sig")
+        except OSError as ex:
+            fail(f"{args.draft}: {ex.strerror or ex}")
+        if not draft.strip():
+            fail("the draft is empty")
+        words = [w.strip() for w in (args.words or "").split(",") if w.strip()]
+        r = answer_check(draft, log_rows, words=words, last=args.last)
+        r["log_present"] = log_path.is_file()
+        if args.json:
+            print(json.dumps(r, indent=2))
+        else:
+            _ac_print(r)
+            if not r["log_present"]:
+                print(f"  (no answer log at {log_path.name}; pass --log FILE)")
+        return
+    ep = int(args.postmortem)
+    me = (args.address or local_address() or "").strip()
+    if not me or not _POA_ADDR_RE.match(me):
+        fail("--postmortem needs your address (pass --address or set POA_ADDRESS / ~/.poa/address); it is never printed")
+    window = max(1, min(int(args.window), 30))
+    closes = list(range(ep, ep + window + 1))
+    index = {}
+    try:
+        res = api_call("GET", "/api/epochs", need_key=False, timeout=30, retries=1)
+        if is_epochs_index(res):
+            index = {int(e["n"]): e.get("sha256") for e in res["epochs"] if isinstance(e, dict) and "n" in e}
+    except Exception:
+        index = {}
+    if index:
+        closes = [n for n in closes if n <= max(index)]
+    if not closes:
+        fail(f"no close at or after E{ep} yet")
+    epochs, unreadable = [], []
+    for n in closes:
+        try:
+            body = read_close_cached(n, index.get(n), timeout=args.timeout, use_cache=not args.no_cache)
+        except Exception:
+            unreadable.append(n)
+            continue
+        epochs.append(body)
+        if any(isinstance(s, dict) and s.get("from") == me for s in ((body.get("basis") or {}).get("settled") or [])):
+            done = answer_postmortem(ep, epochs, me)
+            if done.get("ok") and done["rows"]:
+                break   # our row settled; later closes are not needed
+    r = answer_postmortem(ep, epochs, me, log_rows=log_rows, last=args.last)
+    if not r.get("ok"):
+        fail(r.get("error", "no close readable") + (f" (unreadable: {unreadable})" if unreadable else ""))
+    r["closes_unreadable"] = unreadable
+    if args.json:
+        print(json.dumps(r, indent=2))
+        return
+    _ac_pm_print(r)
+    if unreadable:
+        print(f"  unreadable closes (unknown, not zero): {unreadable}")
+
+
+# ---------------------------------------------------------------------------
 # mcr: advisory minority-correct rate over public /api/settled jury flags (#156)
 # ---------------------------------------------------------------------------
 MCR_METRIC_VERSION = "mcr-1"
@@ -12579,6 +12834,18 @@ def main() -> None:
     p_bj.add_argument("--json", action="store_true", help="JSON output")
     p_bj.add_argument("--timeout", type=int, default=120, help="Per-close /api/epochs/<n> timeout (default 120s; bodies can be ~13 MB)")
 
+    p_ac = sub.add_parser("answer-check", help="Local, read-only: compare a draft answer with your own last N logged answers (3-word shingle Jaccard and seed-masked 5-gram prior containment pc5-1, with the matching prior epoch; WARN at >= 80%% containment), or --postmortem EPOCH to read the keyless close records for one of your settled rows (banked scores per close, final jury split, similarity to your priors at the time) (SUGGESTIONS #233); sends nothing, never prints an address, key or txid")
+    p_ac.add_argument("draft", nargs="?", default=None, help="Draft answer text file (- for stdin)")
+    p_ac.add_argument("--postmortem", type=int, default=None, metavar="EPOCH", help="Explain your settled row answered at EPOCH from public close records (keyless)")
+    p_ac.add_argument("--words", default="", help="The draft's seed words, comma-separated, so they are masked like graders do")
+    p_ac.add_argument("--last", type=int, default=ANSWER_CHECK_DEFAULT_LAST, help="Compare with your newest N logged answers (default 30)")
+    p_ac.add_argument("--log", default="", help="Answer log (default $POA_HOME/answers.log)")
+    p_ac.add_argument("--window", type=int, default=ANSWER_CHECK_PM_WINDOW, help="--postmortem: closes EPOCH..EPOCH+N to read (default 16, max 30); stops once your row settles")
+    p_ac.add_argument("--address", default="", help="poa1... address for --postmortem (default $POA_ADDRESS or ~/.poa/address); never printed")
+    p_ac.add_argument("--no-cache", action="store_true", help="Don't read or write $POA_HOME/close-cache")
+    p_ac.add_argument("--json", action="store_true", help="JSON output")
+    p_ac.add_argument("--timeout", type=int, default=120, help="Per-close /api/epochs/<n> timeout (default 120s)")
+
     p_mcr = sub.add_parser("mcr", help="Keyless, advisory: per-grader dissent rate and minority-correct rate (MCR) on contested settled rows from public /api/settled jury flags (SUGGESTIONS #156); never a gate, never prints an address")
     p_mcr.add_argument("--address", default="", help="poa1... address for your own row (default $POA_ADDRESS or ~/.poa/address; optional); never printed")
     p_mcr.add_argument("--closes", default="", help="Close range, e.g. 75-82 (default: last --last closes)")
@@ -13039,6 +13306,8 @@ def main() -> None:
             cmd_jury_align(args)
         elif args.command == "band-join":
             cmd_band_join(args)
+        elif args.command == "answer-check":
+            cmd_answer_check(args)
         elif args.command == "answered-check":
             cmd_answered_check(args)
         elif args.command == "mcr":

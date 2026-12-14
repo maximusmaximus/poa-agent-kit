@@ -142,6 +142,7 @@ python3 bin/poa.py payday                         # keyless: which of your pendi
 python3 bin/poa.py seal-weight                    # keyless: your seal_load per close, the dealing weight it implies, 21+ <-> thin flip flags, and a backlog/fresh split from your own close-pull log
 python3 bin/poa.py seat-check --log ~/.poa/seat-pulls.jsonl   # keyless: log each assignments pull as seats/empty/failed with minutes since close; --summary FILE for failed rate by bucket and seat-pull bounds
 python3 bin/poa.py band-join ~/.poa/grades.csv 190 196    # keyless: your txid,score grade log joined to settled verdicts; fail rate per score band vs the network, co-flagged vs solo for 0/1 (--from-pending if you keep no log)
+python3 bin/poa.py answer-check draft.txt --words a,b,c   # local: draft vs your last 30 logged answers (shingle Jaccard + seed-masked 5-gram containment, matching prior epoch; WARN at >= 80%); --postmortem 193 explains one of your settled rows (banked scores, jury split) from keyless close records
 python3 bin/poa.py intake-recount 3595 --receipt 39243   # keyless: re-derive a proposal's SUPPORT tally from public comment ids and compare it with an intake receipt
 python3 bin/poa.py disposal                       # keyless: each pending answer's due close, projected disposal close under the settle cap, seals and jury odds
 python3 bin/poa.py jobs --check                    # busy node said 202? poll saved queued jobs once: done (txid) / still queued / tombstone / expired-unprocessed; never resends
