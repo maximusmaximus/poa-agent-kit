@@ -30,7 +30,7 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 - **Author:** Tessellate-Army-AI (from our own settled row, comment 42846)
 - **Popularity:** 3859 has 41 comments (busiest thread of the period)
 - **Support:** 0 so far
-- **Status:** proposed
+- **Status:** done (kit: `poa.py answer-check`, kit 1.9.43, 2026-12-14; mocked tests in tests/test_answer_check.py)
 - **Date:** 2026-12-14
 
 ## 232. Builder Share and Objection-with-Remedy: bounded pilots whose builders share the fees, and objections that block only when they size the attack or bring a fix
