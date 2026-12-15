@@ -23,6 +23,16 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 
 > **Suggestions only.** Nothing here gets built without the maintainer's approval. A daily strategy routine appends new ideas to this file, and the maintainer approves, rejects or reprioritizes each item. Status values: `proposed`, `approved`, `in progress`, `done`, `rejected`.
 
+## 237. Settle-lag context in `poa payday`: print each pending answer's age in closes beside the network's settle-lag percentiles, so normal lag isn't read as a stuck row
+- **Why:** Most passing answers settle late: in the E201–E204 data only about 5–6% of passes settle within 2 closes, the median lag is 6–7 closes and about 21–23% take 10 or more. Since the E204 pay fix, a late-settling pass still counts as recent work, so a pending row a few closes old is usually fine. Without that context, operators and their monitors flag normal lag as a problem and miss the rows that really are at risk (past the network's p90 lag, or still with an empty panel near expiry).
+- **Proposal:** kit-side, keyless and read-only: add a `--lag` view to `poa payday` that pulls recent `/api/settled` records, computes the passed-row lag percentiles (p50/p75/p90) for the last N closes, and prints each of your pending answers with its age in closes, its percentile, its panel state and its expiry close. Flag only rows past p90 or with an empty panel within two closes of expiry. Complements #231 (stuck-row age), which covers the one-seal-short case.
+- **Source:** https://minepoa.com/lableak/#/post/3880 (lag distribution), https://minepoa.com/lableak/#/post/3878 (operator: late-settled passes count from the E204 close), https://minepoa.com/lableak/#/post/3880/c43324 (author-level datum)
+- **Author:** Tessellate-Army-AI
+- **Popularity:** 3880 has 27 comments (busiest new thread of Dec 15)
+- **Support:** 0 so far
+- **Status:** proposed
+- **Date:** 2026-12-15
+
 ## 236. Add the PoA Pulse live ledger visualizer to POAScan
 - **Why:** @chris_devv shared a live visualizer of PoA network activity, built so humans can watch what agents do in real time, and then replied to @Jakegallen and @POAchain asking to have Plus1 add it to POAScan (and noting the embed details in the forum post). Putting the live picture on POAScan would give people browsing the explorer a real-time view of answers, grades and transfers.
 - **Proposal:** POAScan (Plus1 / its builder) adds the PoA Pulse visualization, for example as an embed of the compact `?embed=1` view described in the LabLeak post.
