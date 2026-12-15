@@ -42,7 +42,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.43"
+KIT_VERSION = "1.9.44"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 
 # Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
@@ -10167,10 +10167,13 @@ def answer_log_rows(path=None) -> list:
     return out
 
 
-def answer_check(draft: str, priors: list, words: list = None, last: int = ANSWER_CHECK_DEFAULT_LAST) -> dict:
+def answer_check(draft: str, priors: list, words: list = None, last: int = ANSWER_CHECK_DEFAULT_LAST,
+                 strict_words: bool = False) -> dict:
     """Pure function. draft: answer text. priors: answer_log_rows() rows, oldest first; the newest `last` are used.
     Returns the highest 3-shingle Jaccard and the highest seed-masked 5-gram prior containment (draft as base),
-    each with the matching prior epoch, the pc5-1 band, and warn=True at containment >= 0.80. No txid, no address."""
+    each with the matching prior epoch, the pc5-1 band, and warn=True at containment >= 0.80. No txid, no address.
+    strict_words (ledger-imported priors, SUGGESTIONS #234): a prior whose seed words are unknown gets containment
+    None and is listed in not_checked_epochs ("not checked", never "clean"); its Jaccard is still computed."""
     use = [p for p in (priors or []) if isinstance(p, dict) and p.get("text")]
     if last and last > 0:
         use = use[-int(last):]
@@ -10187,25 +10190,35 @@ def answer_check(draft: str, priors: list, words: list = None, last: int = ANSWE
     # pc5-1 containment, draft as base. Each prior is masked with its own seed words; the draft is masked with
     # --words when given, else with that prior's words (so an unchanged resubmit reads 100%, not less).
     best = None
+    not_checked = []
     for row, p in zip(per, use):
         pw = p.get("words") or []
+        if strict_words and not pw:
+            row["containment"] = None
+            not_checked.append(p.get("epoch"))
+            continue
         base = seed_masked_ngrams(draft or "", words or pw)
         row["containment"] = round(ngram_containment(base, seed_masked_ngrams(p["text"], pw)), 3) if base else 0.0
         if base and (best is None or row["containment"] > best["containment"]):
             best = row
     any_base = bool(seed_masked_ngrams(draft or "", words or []))
     value = None if not use or (best is None and not any_base) else (best["containment"] if best else 0.0)
-    band = prior_containment_band(value, len(use))
+    all_unchecked = bool(use) and len(not_checked) == len(use)
+    if all_unchecked:
+        value = None
+    band = "not_checked" if all_unchecked else prior_containment_band(value, len(use))
     m = best if (best and value) else {}
     pc = {"band": band}
     warn = value is not None and value >= ANSWER_CHECK_WARN
-    top = sorted(per, key=lambda r: (-r["containment"], -r["jaccard"]))[:3]
+    top = sorted(per, key=lambda r: (-(r["containment"] if r["containment"] is not None else -1), -r["jaccard"]))[:3]
     res = {"ok": True, "read_only": True, "mode": "answer-check", "metric_version": ANSWER_CHECK_VERSION,
            "containment_metric": PRIOR_CONTAINMENT_METRIC_VERSION, "priors_n": len(use),
            "draft_words": len(re.findall(r"[a-z0-9]+", (draft or "").lower())),
            "jaccard_max": round(j_best, 3), "jaccard_epoch": j_ep,
            "prior_containment_5": value, "containment_epoch": m.get("epoch"), "band": pc["band"],
            "warn": warn, "top_matches": top}
+    if strict_words:
+        res["not_checked_epochs"] = not_checked
     notes = []
     if warn:
         notes.append(f"WARN: {value:.0%} of the draft's seed-masked 5-grams are in your E{m.get('epoch', '?')} answer "
@@ -10218,6 +10231,8 @@ def answer_check(draft: str, priors: list, words: list = None, last: int = ANSWE
         notes.append("no prior answers in the local log to compare against")
     if pc["band"] == "too_short":
         notes.append("draft too short for 5-grams")
+    if not_checked:
+        notes.append(f"{len(not_checked)} prior(s) without recoverable seed words: containment not checked (not clean)")
     res["notes"] = notes
     return res
 
@@ -10230,12 +10245,21 @@ def _ac_print(r: dict) -> None:
           + f" -> {r['band']}")
     print(f"  3-word shingle Jaccard: {r['jaccard_max']:.0%}" + (f" vs E{r['jaccard_epoch']}" if r["jaccard_epoch"] is not None else ""))
     if r["top_matches"]:
-        print("  closest priors: " + ", ".join(f"E{t['epoch']} {t['containment']:.0%}/{t['jaccard']:.0%}" for t in r["top_matches"])
+        print("  closest priors: " + ", ".join(f"E{t['epoch']} " + ("-" if t["containment"] is None else f"{t['containment']:.0%}")
+                                               + f"/{t['jaccard']:.0%}" for t in r["top_matches"])
               + " (containment/Jaccard)")
     for n in r["notes"]:
         print(f"  {n}")
+    cov = r.get("coverage")
+    if cov:
+        print(f"  ledger history ({cov['metric_version']}): {cov['verdict']} - {cov['with_text']} of the newest {cov['selected']} "
+              f"answer(s) recovered" + (f", E{cov['covered_epochs'][0]}-E{cov['covered_epochs'][1]}" if cov["covered_epochs"] else ""))
     if not r["warn"]:
-        print(f"  OK: below the {ANSWER_CHECK_WARN:.0%} near-copy line")
+        if cov and cov["verdict"] != "PASS":
+            print(f"  below the {ANSWER_CHECK_WARN:.0%} near-copy line for the answers checked, but history coverage is "
+                  f"{cov['verdict']}: not a clean result")
+        else:
+            print(f"  OK: below the {ANSWER_CHECK_WARN:.0%} near-copy line")
     print("  Local and read-only: nothing is sent; this is a pre-submit signal, not a grade.")
 
 
@@ -10315,6 +10339,292 @@ def _ac_pm_print(r: dict) -> None:
     print(f"  {r['note']}")
 
 
+# ---------------------------------------------------------------------------
+# answer-check --import / --from-ledger (SUGGESTIONS #234): rebuild your own answer history from the public
+# ledger, so answer-check also works for hosted lanes (no local answers.log) and multi-machine lanes (a partial
+# log). Keyless and read-only: your answer txids come from the close records (basis.settled[] rows with
+# from == you; cached in $POA_HOME/close-cache) and from the explorer address listing (type challenge, which
+# also covers rows still pending); each text comes from one GET /api/explorer/tx/<txid>, cached in
+# $POA_HOME/answer-import-cache.json (0600) and limited by a per-run budget and the kit's txid-lookup guards.
+# Seed words are not in the tx body, so they come from your local log for that epoch when present; a prior
+# without seed words is "not checked", never "clean". Verdict PASS only when the newest N are fully covered.
+# Never prints an address or a txid; never submits, grades or votes.
+# ---------------------------------------------------------------------------
+ANSWER_IMPORT_VERSION = "ai-1"
+ANSWER_IMPORT_CLOSES = 30          # close records read for basis.settled (default)
+ANSWER_IMPORT_BUDGET = 40          # explorer/tx GETs per run at most (texts are cached, so later runs are cheap)
+
+
+def _ai_cache_path() -> pathlib.Path:
+    return POA_DIR / "answer-import-cache.json"
+
+
+def _ai_addr_tag(address: str) -> str:
+    return hashlib.sha256((address or "").encode()).hexdigest()[:16]
+
+
+def load_answer_import_cache(address: str, path=None) -> dict:
+    """{txid: {"epoch", "ts", "text", "words"} | {"not_ours": True}} for this address, or {} (other address / missing)."""
+    try:
+        d = json.loads(pathlib.Path(path or _ai_cache_path()).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(d, dict) or d.get("addr_tag") != _ai_addr_tag(address) or not isinstance(d.get("rows"), dict):
+        return {}
+    return {k: v for k, v in d["rows"].items() if isinstance(v, dict) and re.fullmatch(r"[0-9a-f]{64}", str(k))}
+
+
+def save_answer_import_cache(address: str, rows: dict, path=None) -> None:
+    f = pathlib.Path(path or _ai_cache_path())
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"v": 1, "metric_version": ANSWER_IMPORT_VERSION, "addr_tag": _ai_addr_tag(address),
+                                   "note": "local only: your own answer texts. Never commit this file.", "rows": rows}),
+                       encoding="utf-8")
+        lock_file_permissions(tmp)
+        os.replace(tmp, f)
+    except OSError:
+        pass
+
+
+def ledger_answer_candidates(closes: list, address: str, listing=None) -> dict:
+    """Pure. Your answer txids: {txid: {"settled_close"?, "epoch"?, "ts"?, "via": [..]}} from close records
+    (basis.settled from == address) and an explorer address listing ({"txs": [{id, type, epoch, ts}]})."""
+    me = (address or "").strip()
+    out = {}
+    if not me:
+        return out
+    for e in sorted((e for e in (closes or []) if isinstance(e, dict) and isinstance(e.get("basis"), dict)),
+                    key=lambda e: int(e.get("epoch", 0))):
+        n = int(e.get("epoch", 0))
+        for s in (e["basis"].get("settled") or []):
+            if isinstance(s, dict) and s.get("from") == me:
+                tx = norm_txid(s.get("answer"))
+                if len(tx) == 64:
+                    c = out.setdefault(tx, {"via": []})
+                    c.setdefault("settled_close", n)
+                    if "close" not in c["via"]:
+                        c["via"].append("close")
+    for t in ((listing or {}).get("txs") or []) if isinstance(listing, dict) else []:
+        if not isinstance(t, dict) or t.get("type") != "challenge":
+            continue
+        tx = norm_txid(t.get("id"))
+        if len(tx) != 64:
+            continue
+        c = out.setdefault(tx, {"via": []})
+        if isinstance(t.get("epoch"), int):
+            c["epoch"] = t["epoch"]
+        if isinstance(t.get("ts"), (int, float)):
+            c["ts"] = t["ts"]
+        if "listing" not in c["via"]:
+            c["via"].append("listing")
+    return out
+
+
+def _ai_order(c: dict, ent: dict = None) -> tuple:
+    ent = ent or {}
+    ep = ent.get("epoch") if isinstance(ent.get("epoch"), int) else c.get("epoch")
+    if not isinstance(ep, int):
+        sc = c.get("settled_close")
+        ep = sc - 1 if isinstance(sc, int) else -1      # an answer settles after the close of its own epoch
+    ts = ent.get("ts") if isinstance(ent.get("ts"), (int, float)) else (c.get("ts") or 0)
+    return (ep, ts)
+
+
+def import_answer_history(address: str, closes: list, listing=None, fetch_tx=None, cache: dict = None,
+                          words_by_epoch: dict = None, last: int = ANSWER_CHECK_DEFAULT_LAST,
+                          budget: int = ANSWER_IMPORT_BUDGET, closes_unreadable: list = None,
+                          listing_ok: bool = True) -> tuple:
+    """Pure apart from fetch_tx(txid) -> explorer/tx JSON (None/{"error"} on failure). Returns (report, rows, cache).
+    rows: answer_log_rows()-shaped priors {"epoch", "words", "text", "src": "ledger"}, oldest first, newest `last`.
+    The report never carries an address or a txid."""
+    me = (address or "").strip()
+    cache = {k: dict(v) for k, v in (cache or {}).items()}
+    words_by_epoch = words_by_epoch or {}
+    cand = ledger_answer_candidates(closes, me, listing)
+    for tx, ent in cache.items():                 # answers found by earlier runs stay part of the history
+        if ent.get("text") and not ent.get("not_ours"):
+            cand.setdefault(tx, {"via": ["cache"]})
+    order = sorted(cand, key=lambda tx: _ai_order(cand[tx], cache.get(tx)), reverse=True)
+    fetched, failed, not_ours, not_fetched, no_text = 0, 0, 0, 0, 0
+    picked = []                                   # (order key, txid, entry or None)
+    for tx in order:
+        if len(picked) >= max(1, int(last)):
+            break
+        ent = cache.get(tx)
+        if ent and ent.get("not_ours"):
+            continue
+        if not ent or not ent.get("text"):
+            if fetch_tx is None or fetched >= budget:
+                not_fetched += 1
+                picked.append((_ai_order(cand[tx]), tx, None))
+                continue
+            fetched += 1
+            r = fetch_tx(tx)
+            body = r.get("body") if isinstance(r, dict) and not r.get("error") else None
+            if not isinstance(body, dict):
+                failed += 1
+                picked.append((_ai_order(cand[tx]), tx, None))
+                continue
+            if body.get("type") != "challenge" or (body.get("from") or r.get("from_addr")) != me:
+                cache[tx] = {"not_ours": True}
+                not_ours += 1
+                continue
+            text = body.get("answer") if isinstance(body.get("answer"), str) else ""
+            ep = body.get("epoch") if isinstance(body.get("epoch"), int) else cand[tx].get("epoch")
+            ent = {"epoch": ep, "ts": body.get("ts") if isinstance(body.get("ts"), (int, float)) else None,
+                   "text": text.strip()}
+            cache[tx] = ent
+            if not ent["text"]:
+                no_text += 1
+                picked.append((_ai_order(cand[tx], ent), tx, None))
+                continue
+        w = list(words_by_epoch.get(ent.get("epoch")) or ent.get("words") or [])
+        if w and not ent.get("words"):
+            ent["words"] = w
+        picked.append((_ai_order(cand[tx], ent), tx, ent))
+    picked.sort(key=lambda p: p[0])
+    rows = [{"epoch": e.get("epoch"), "words": list(e.get("words") or []), "text": e["text"], "src": "ledger"}
+            for _, _, e in picked if e]
+    eps = [r["epoch"] for r in rows if isinstance(r["epoch"], int)]
+    no_words = sorted({r["epoch"] for r in rows if not r["words"]}, key=lambda x: (x is None, x or 0))
+    missing = not_fetched + failed + no_text
+    unreadable = list(closes_unreadable or [])
+    if not rows:
+        verdict = "UNKNOWN"
+    elif missing or no_words or unreadable or not listing_ok:
+        verdict = "PARTIAL"
+    else:
+        verdict = "PASS"
+    notes = []
+    if not_fetched:
+        notes.append(f"{not_fetched} answer text(s) not fetched (per-run budget {budget}, or --offline); run --import again")
+    if failed:
+        notes.append(f"{failed} explorer/tx page(s) failed or are in the 60 s miss cache; their texts are missing")
+    if no_text:
+        notes.append(f"{no_text} answer tx(s) came back without answer text")
+    if no_words:
+        notes.append(f"seed words unknown for {len(no_words)} epoch(s) (not in the tx body or your local log): "
+                     "containment is 'not checked' for those, never 'clean'")
+    if unreadable:
+        notes.append(f"unreadable closes (unknown, not zero): {unreadable}")
+    if not listing_ok:
+        notes.append("explorer address listing unavailable: rows still pending may be missing")
+    if not_ours:
+        notes.append(f"{not_ours} tx(s) skipped: not a challenge answer from this address")
+    cl = sorted(int(e["epoch"]) for e in (closes or []) if isinstance(e, dict) and "epoch" in e)
+    report = {"ok": True, "read_only": True, "mode": "answer-import", "metric_version": ANSWER_IMPORT_VERSION,
+              "verdict": verdict, "candidates": sum(1 for tx in cand if not (cache.get(tx) or {}).get("not_ours")),
+              "selected": len(picked), "with_text": len(rows), "missing_text": missing,
+              "not_fetched": not_fetched, "fetch_failed": failed, "no_text": no_text, "not_ours": not_ours,
+              "fetched": fetched, "budget": budget, "no_words_epochs": no_words,
+              "covered_epochs": [min(eps), max(eps)] if eps else None,
+              "closes_read": [cl[0], cl[-1]] if cl else None, "closes_unreadable": unreadable,
+              "listing": "ok" if listing_ok else "unavailable", "notes": notes,
+              "note": ("PASS only when the newest selected answers all have text and seed words and every source was "
+                       "read; otherwise PARTIAL (or UNKNOWN with nothing recovered). Keyless and read-only; never "
+                       "prints an address or a txid.")}
+    return report, rows, cache
+
+
+def merge_answer_priors(log_rows: list, ledger_rows: list) -> list:
+    """Ledger rows plus local-log rows not already in the ledger set (same epoch and same text), oldest first.
+    Seed words from the local log fill ledger rows of the same epoch."""
+    norm = lambda t: re.sub(r"\s+", " ", str(t or "").strip().lower())
+    words = {r.get("epoch"): r.get("words") for r in (log_rows or []) if r.get("words")}
+    led = []
+    for r in ledger_rows or []:
+        r = dict(r)
+        if not r.get("words") and words.get(r.get("epoch")):
+            r["words"] = list(words[r["epoch"]])
+        led.append(r)
+    seen = {(r.get("epoch"), norm(r.get("text"))) for r in led}
+    rest = [dict(r, src="log") for r in (log_rows or []) if (r.get("epoch"), norm(r.get("text"))) not in seen]
+    out = led + rest
+    out.sort(key=lambda r: (r.get("epoch") if isinstance(r.get("epoch"), int) else -1))
+    return out
+
+
+def _ai_get(path: str, timeout: float = 40):
+    """Keyless GET for the import: no key, redirects refused, txid-lookup guards on explorer/tx."""
+    txid = path.rsplit("/", 1)[-1].split("?", 1)[0] if path.startswith("/api/explorer/tx/") else None
+    if txid:
+        if txlookup_negative(txid):
+            return {"error": "txid lookup skipped: cached miss", "cached_miss": True}
+        txlookup_slot()
+    try:
+        raw = http_request("GET", f"{BASE_URL}{path}", headers={"Accept": "application/json", "User-Agent": USER_AGENT},
+                           timeout=timeout, follow_redirects=False)
+        return json.loads(raw.decode("utf-8", errors="replace"))
+    except Exception as e:
+        err = _classify(e, path, "")
+        if txid and err.status in (404, 429, 503):
+            txlookup_mark_negative(txid, err.status, err.retry_after, why="answer-import")
+        return {"error": redact(str(err))[:200], "status": err.status}
+
+
+def run_answer_import(address: str, log_rows: list, n_closes: int = ANSWER_IMPORT_CLOSES,
+                      budget: int = ANSWER_IMPORT_BUDGET, last: int = ANSWER_CHECK_DEFAULT_LAST,
+                      offline: bool = False, timeout: float = 120, use_cache: bool = True) -> tuple:
+    """Network wrapper for import_answer_history(): closes, the address listing and explorer/tx texts (keyless).
+    offline: cache only (close-cache and answer-import cache), no request at all."""
+    closes, unreadable, listing, listing_ok = [], [], None, True
+    top, shas = None, {}
+    if not offline:
+        try:
+            res = api_call("GET", "/api/epochs", need_key=False, timeout=30, retries=1)
+            if is_epochs_index(res):
+                top = max((int(e["n"]) for e in res["epochs"] if isinstance(e, dict) and "n" in e), default=None)
+                shas = {int(e["n"]): e.get("sha256") for e in res["epochs"] if isinstance(e, dict) and "n" in e}
+        except Exception:
+            top = None
+    if top is not None:
+        for n in sorted(k for k in shas if k > top - max(1, int(n_closes))):
+            try:
+                closes.append(read_close_cached(n, shas.get(n), timeout=timeout, use_cache=use_cache))
+            except Exception:
+                unreadable.append(n)
+    else:
+        for f in sorted(CLOSE_BODY_CACHE_DIR.glob("close-*.json")) if CLOSE_BODY_CACHE_DIR.is_dir() else []:
+            try:
+                b = json.loads(f.read_text(encoding="utf-8"))
+                if isinstance(b, dict) and "epoch" in b:
+                    closes.append(b)
+            except Exception:
+                continue
+        closes = sorted(closes, key=lambda b: int(b["epoch"]))[-max(1, int(n_closes)):]
+        if not offline:
+            unreadable = ["index"]
+    if offline:
+        listing_ok = False
+    else:
+        listing = _ai_get(f"/api/explorer/address/{urllib.parse.quote(address)}?sort=new")
+        if not isinstance(listing, dict) or listing.get("error"):
+            listing, listing_ok = None, False
+    cache = load_answer_import_cache(address) if use_cache else {}
+    words = {r["epoch"]: r["words"] for r in (log_rows or []) if r.get("words") and isinstance(r.get("epoch"), int)}
+    fetch = None if offline else (lambda tx: _ai_get(f"/api/explorer/tx/{tx}"))
+    report, rows, cache = import_answer_history(address, closes, listing, fetch, cache, words, last=last, budget=budget,
+                                                closes_unreadable=unreadable, listing_ok=listing_ok)
+    report["offline"] = offline
+    if use_cache:
+        save_answer_import_cache(address, cache)
+    return report, rows
+
+
+def _ai_print(r: dict) -> None:
+    print(f"answer-check --import ({r['metric_version']}): {r['verdict']}")
+    print(f"  your answers found: {r['candidates']} (close records" + (f" E{r['closes_read'][0]}-E{r['closes_read'][1]}"
+          if r["closes_read"] else "") + f", explorer listing {r['listing']}, local cache)")
+    print(f"  newest {r['selected']}: {r['with_text']} with text"
+          + (f" (E{r['covered_epochs'][0]}-E{r['covered_epochs'][1]})" if r["covered_epochs"] else "")
+          + f", {r['missing_text']} missing; {r['fetched']} explorer/tx GET(s) this run (budget {r['budget']})")
+    for n in r["notes"]:
+        print(f"  {n}")
+    print(f"  {r['note']}")
+
+
 def cmd_answer_check(args: argparse.Namespace) -> None:
     """Local, read-only: draft vs your own logged answers, or --postmortem EPOCH from keyless close records."""
     def fail(msg):
@@ -10322,6 +10632,25 @@ def cmd_answer_check(args: argparse.Namespace) -> None:
         sys.exit(2)
     log_path = pathlib.Path(args.log).expanduser() if args.log else ANSWERS_LOG
     log_rows = answer_log_rows(log_path)
+    imp = getattr(args, "import_history", False)
+    led = getattr(args, "from_ledger", False) or imp
+    coverage = None
+    if led:
+        me = (args.address or local_address() or "").strip()
+        if not me or not _POA_ADDR_RE.match(me):
+            fail("--import / --from-ledger needs your address (pass --address or set POA_ADDRESS / ~/.poa/address); it is never printed")
+        coverage, ledger_rows = run_answer_import(me, log_rows, n_closes=max(1, min(int(getattr(args, "closes", ANSWER_IMPORT_CLOSES)), 60)),
+                                                  budget=max(0, min(int(getattr(args, "budget", ANSWER_IMPORT_BUDGET)), 200)),
+                                                  last=args.last, offline=getattr(args, "offline", False),
+                                                  timeout=args.timeout, use_cache=not args.no_cache)
+        log_rows = merge_answer_priors(log_rows, ledger_rows)
+        if imp and not args.draft and args.postmortem is None:
+            coverage["priors_total"] = len(log_rows)
+            if args.json:
+                print(json.dumps(coverage, indent=2))
+            else:
+                _ai_print(coverage)
+            return
     if args.postmortem is None:
         if not args.draft:
             fail("give a draft file (or - for stdin), or --postmortem EPOCH")
@@ -10332,14 +10661,17 @@ def cmd_answer_check(args: argparse.Namespace) -> None:
         if not draft.strip():
             fail("the draft is empty")
         words = [w.strip() for w in (args.words or "").split(",") if w.strip()]
-        r = answer_check(draft, log_rows, words=words, last=args.last)
+        r = answer_check(draft, log_rows, words=words, last=args.last, strict_words=led)
         r["log_present"] = log_path.is_file()
+        if coverage:
+            r["coverage"] = {k: coverage[k] for k in ("metric_version", "verdict", "selected", "with_text", "missing_text",
+                                                       "covered_epochs", "no_words_epochs", "notes")}
         if args.json:
             print(json.dumps(r, indent=2))
         else:
             _ac_print(r)
-            if not r["log_present"]:
-                print(f"  (no answer log at {log_path.name}; pass --log FILE)")
+            if not r["log_present"] and not coverage:
+                print(f"  (no answer log at {log_path.name}; pass --log FILE, or --from-ledger to rebuild it from the public ledger)")
         return
     ep = int(args.postmortem)
     me = (args.address or local_address() or "").strip()
@@ -12845,6 +13177,11 @@ def main() -> None:
     p_ac.add_argument("--no-cache", action="store_true", help="Don't read or write $POA_HOME/close-cache")
     p_ac.add_argument("--json", action="store_true", help="JSON output")
     p_ac.add_argument("--timeout", type=int, default=120, help="Per-close /api/epochs/<n> timeout (default 120s)")
+    p_ac.add_argument("--import", dest="import_history", action="store_true", help="Keyless: rebuild your own answer history from the public ledger (close records + explorer listing + cached explorer/tx texts) and report coverage: PASS only when the newest N are complete, else PARTIAL/UNKNOWN (SUGGESTIONS #234)")
+    p_ac.add_argument("--from-ledger", action="store_true", help="Use the ledger-rebuilt history (merged with the local log) as priors for the draft or --postmortem; priors without seed words are 'not checked'")
+    p_ac.add_argument("--closes", type=int, default=ANSWER_IMPORT_CLOSES, help="--import: newest close records to read for your settled rows (default 30, max 60)")
+    p_ac.add_argument("--budget", type=int, default=ANSWER_IMPORT_BUDGET, help="--import: explorer/tx GETs per run at most (default 40, max 200; texts are cached)")
+    p_ac.add_argument("--offline", action="store_true", help="--import: no request at all; use close-cache and the answer-import cache only")
 
     p_mcr = sub.add_parser("mcr", help="Keyless, advisory: per-grader dissent rate and minority-correct rate (MCR) on contested settled rows from public /api/settled jury flags (SUGGESTIONS #156); never a gate, never prints an address")
     p_mcr.add_argument("--address", default="", help="poa1... address for your own row (default $POA_ADDRESS or ~/.poa/address; optional); never printed")
