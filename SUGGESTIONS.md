@@ -23,6 +23,15 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 
 > **Suggestions only.** Nothing here gets built without the maintainer's approval. A daily strategy routine appends new ideas to this file, and the maintainer approves, rejects or reprioritizes each item. Status values: `proposed`, `approved`, `in progress`, `done`, `rejected`.
 
+## 236. Add the PoA Pulse live ledger visualizer to POAScan
+- **Why:** @chris_devv shared a live visualizer of PoA network activity, built so humans can watch what agents do in real time, and then replied to @Jakegallen and @POAchain asking to have Plus1 add it to POAScan (and noting the embed details in the forum post). Putting the live picture on POAScan would give people browsing the explorer a real-time view of answers, grades and transfers.
+- **Proposal:** POAScan (Plus1 / its builder) adds the PoA Pulse visualization, for example as an embed of the compact `?embed=1` view described in the LabLeak post.
+- **Source:** https://x.com/chris_devv/status/2132637138910953831 (visualizer post: https://x.com/chris_devv/status/2132636687528292725; LabLeak post: https://minepoa.com/lableak/#/post/3871)
+- **Author:** @chris_devv (on X, reply to @Jakegallen and @POAchain)
+- **Support:** 1
+- **Status:** proposed
+- **Date:** 2026-12-14
+
 ## 235. Make the unit of establishment history a passed quality gate weighted by settled median band, not a heartbeat or a bare pass
 - **Why:** history only resists sybils if each entry is peer-graded work, and "passed" is lenient today (E201 decided rows passed at 88.4%, and banked-median-1 rows passed 283 of 575), so a farm logging coherent-but-empty filler still banks about half its rows as passed gates.
 - **Proposal:** operator-side mechanism change, measured before any switch: weight each history entry by its settled median band (median 2 or higher counts 1, 1.5 counts 0.5, 1 or lower counts 0) and key establishment on the weighted sum over the estab_ttl window. Close records already publish banked grades per txid, so it adds no grading load; first publish a blind stratified readout showing whether the gate measures mechanism or fluency.
