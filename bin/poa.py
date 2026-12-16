@@ -42,7 +42,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.44"
+KIT_VERSION = "1.9.45"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 
 # Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
@@ -10163,8 +10163,21 @@ def answer_log_rows(path=None) -> list:
             continue
         ep = fields.get("epoch", "")
         words = [w.strip() for w in fields.get("words", "").split(",") if w.strip()]
-        out.append({"line_no": i, "epoch": int(ep) if ep.isdigit() else None, "words": words, "text": text})
+        row = {"line_no": i, "epoch": int(ep) if ep.isdigit() else None, "words": words, "text": text}
+        tx = norm_txid(fields.get("txid"))
+        if len(tx) == 64:
+            row["txid"] = tx                # kept for the ledger import only; never printed
+        out.append(row)
     return out
+
+
+def answers_log_line(epoch, words, text: str, txid=None, ts: str = None) -> str:
+    """One answers.log row: ts, chain, epoch, words, txid (when a full 64-hex txid is known; SUGGESTIONS #238), text.
+    The text stays the last tab field, so readers that take parts[-1] as the answer keep working."""
+    ts = ts or datetime.datetime.now(datetime.timezone.utc).isoformat()
+    tx = norm_txid(txid)
+    tx_part = f"\ttxid={tx}" if len(tx) == 64 else ""
+    return f"{ts}\tchain={MAINNET_CHAIN_ID}\tepoch={epoch}\twords={','.join(words or [])}{tx_part}\t{text}\n"
 
 
 def answer_check(draft: str, priors: list, words: list = None, last: int = ANSWER_CHECK_DEFAULT_LAST,
@@ -10350,13 +10363,71 @@ def _ac_pm_print(r: dict) -> None:
 # without seed words is "not checked", never "clean". Verdict PASS only when the newest N are fully covered.
 # Never prints an address or a txid; never submits, grades or votes.
 # ---------------------------------------------------------------------------
-ANSWER_IMPORT_VERSION = "ai-1"
+ANSWER_IMPORT_VERSION = "ai-2"
 ANSWER_IMPORT_CLOSES = 30          # close records read for basis.settled (default)
 ANSWER_IMPORT_BUDGET = 40          # explorer/tx GETs per run at most (texts are cached, so later runs are cheap)
 
 
 def _ai_cache_path() -> pathlib.Path:
     return POA_DIR / "answer-import-cache.json"
+
+
+def _ai_records_path() -> pathlib.Path:
+    return POA_DIR / "answer-records.jsonl"
+
+
+def load_answer_records(path=None) -> list:
+    """Answer-time records written by `answer-check --record` (SUGGESTIONS #238): [{"epoch", "txid", "words", "ts"}].
+    Lines that don't parse or lack a 64-hex txid are skipped. [] when the file is missing."""
+    out = []
+    for line in read_log_lines(pathlib.Path(path or _ai_records_path())):
+        try:
+            d = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(d, dict):
+            continue
+        tx = norm_txid(d.get("txid"))
+        if len(tx) != 64:
+            continue
+        out.append({"epoch": d.get("epoch") if isinstance(d.get("epoch"), int) else None, "txid": tx,
+                    "words": [str(w) for w in (d.get("words") or []) if str(w).strip()], "ts": d.get("ts")})
+    return out
+
+
+def make_answer_record(epoch: int, txid: str, challenge: dict = None, words: list = None, now_iso: str = None) -> dict:
+    """Pure. One answer-time record (epoch, words, txid, time). Words come from --words, else from the keyless
+    /api/challenge/<address> read, and only when that read is for the same epoch (a later epoch's words would
+    mis-match the answer, so they are left empty and the reason is kept)."""
+    tx = norm_txid(txid)
+    if len(tx) != 64:
+        return {"ok": False, "error": "TXID must be the full 64-character hex answer txid"}
+    rec = {"v": 1, "epoch": int(epoch), "txid": tx, "words": [], "words_source": None,
+           "ts": now_iso or datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()}
+    note = None
+    if words:
+        rec["words"], rec["words_source"] = [w for w in words if w], "--words"
+    elif isinstance(challenge, dict) and challenge.get("words"):
+        if challenge.get("epoch") == int(epoch):
+            rec["words"] = [str(w) for w in challenge["words"] if str(w).strip()]
+            rec["words_source"] = "challenge"
+            if challenge.get("superseded"):
+                note = "the challenge read says superseded: the words were rotated; pass --words with the ones you answered"
+        else:
+            note = (f"the challenge is now E{challenge.get('epoch')}, not E{int(epoch)}: words not snapshotted "
+                    "(pass --words with the ones you answered)")
+    else:
+        note = "challenge words not readable: words not snapshotted (pass --words with the ones you answered)"
+    return {"ok": True, "record": rec, "note": note}
+
+
+def append_answer_record(rec: dict, path=None) -> pathlib.Path:
+    f = pathlib.Path(path or _ai_records_path())
+    f.parent.mkdir(parents=True, exist_ok=True)
+    with f.open("a", encoding="utf-8") as fp:
+        fp.write(json.dumps(rec, sort_keys=True) + "\n")
+    lock_file_permissions(f)
+    return f
 
 
 def _ai_addr_tag(address: str) -> str:
@@ -10435,14 +10506,29 @@ def _ai_order(c: dict, ent: dict = None) -> tuple:
 def import_answer_history(address: str, closes: list, listing=None, fetch_tx=None, cache: dict = None,
                           words_by_epoch: dict = None, last: int = ANSWER_CHECK_DEFAULT_LAST,
                           budget: int = ANSWER_IMPORT_BUDGET, closes_unreadable: list = None,
-                          listing_ok: bool = True) -> tuple:
+                          listing_ok: bool = True, records: list = None, now_iso: str = None) -> tuple:
     """Pure apart from fetch_tx(txid) -> explorer/tx JSON (None/{"error"} on failure). Returns (report, rows, cache).
     rows: answer_log_rows()-shaped priors {"epoch", "words", "text", "src": "ledger"}, oldest first, newest `last`.
-    The report never carries an address or a txid."""
+    records (SUGGESTIONS #238): answer-time records {"epoch", "txid", "words"} from answers.log rows with a txid and
+    from `answer-check --record`; their txids join the candidates and their words (snapshotted at submit time)
+    win over later reads. The report never carries an address or a txid."""
     me = (address or "").strip()
     cache = {k: dict(v) for k, v in (cache or {}).items()}
     words_by_epoch = words_by_epoch or {}
     cand = ledger_answer_candidates(closes, me, listing)
+    rec_by_tx = {}
+    for r in records or []:
+        tx = norm_txid((r or {}).get("txid"))
+        if len(tx) != 64:
+            continue
+        prev = rec_by_tx.get(tx) or {}
+        rec_by_tx[tx] = {"epoch": r.get("epoch") if isinstance(r.get("epoch"), int) else prev.get("epoch"),
+                         "words": list(r.get("words") or prev.get("words") or [])}
+        c = cand.setdefault(tx, {"via": []})
+        if isinstance(rec_by_tx[tx]["epoch"], int) and not isinstance(c.get("epoch"), int):
+            c["epoch"] = rec_by_tx[tx]["epoch"]
+        if "record" not in c["via"]:
+            c["via"].append("record")
     for tx, ent in cache.items():                 # answers found by earlier runs stay part of the history
         if ent.get("text") and not ent.get("not_ours"):
             cand.setdefault(tx, {"via": ["cache"]})
@@ -10480,10 +10566,13 @@ def import_answer_history(address: str, closes: list, listing=None, fetch_tx=Non
                 no_text += 1
                 picked.append((_ai_order(cand[tx], ent), tx, None))
                 continue
-        w = list(words_by_epoch.get(ent.get("epoch")) or ent.get("words") or [])
-        if w and not ent.get("words"):
+        rw = (rec_by_tx.get(tx) or {}).get("words") or []
+        w = list(rw or words_by_epoch.get(ent.get("epoch")) or ent.get("words") or [])
+        if w and (rw or not ent.get("words")):
             ent["words"] = w
         picked.append((_ai_order(cand[tx], ent), tx, ent))
+    picked_tx = {p[1] for p in picked}
+    unpicked = [tx for tx in order if tx not in picked_tx and not (cache.get(tx) or {}).get("not_ours")]
     picked.sort(key=lambda p: p[0])
     rows = [{"epoch": e.get("epoch"), "words": list(e.get("words") or []), "text": e["text"], "src": "ledger"}
             for _, _, e in picked if e]
@@ -10492,11 +10581,19 @@ def import_answer_history(address: str, closes: list, listing=None, fetch_tx=Non
     missing = not_fetched + failed + no_text
     unreadable = list(closes_unreadable or [])
     if not rows:
-        verdict = "UNKNOWN"
+        found = "UNKNOWN"
     elif missing or no_words or unreadable or not listing_ok:
-        verdict = "PARTIAL"
+        found = "PARTIAL"
     else:
+        found = "PASS"
+    newest = newest_coverage(closes, me, listing, listing_ok, unreadable, picked, unpicked, cand, cache, rec_by_tx, last)
+    if not rows:
+        verdict = "UNKNOWN"
+    elif found == "PASS" and newest["verdict"] == "PASS":
         verdict = "PASS"
+    else:
+        verdict = "PARTIAL"
+    words_unknown_rows = sum(1 for r in rows if not r["words"])
     notes = []
     if not_fetched:
         notes.append(f"{not_fetched} answer text(s) not fetched (per-run budget {budget}, or --offline); run --import again")
@@ -10513,19 +10610,126 @@ def import_answer_history(address: str, closes: list, listing=None, fetch_tx=Non
         notes.append("explorer address listing unavailable: rows still pending may be missing")
     if not_ours:
         notes.append(f"{not_ours} tx(s) skipped: not a challenge answer from this address")
+    for why in newest["reasons"]:
+        notes.append(f"newest {int(last)} not proven: {why}")
     cl = sorted(int(e["epoch"]) for e in (closes or []) if isinstance(e, dict) and "epoch" in e)
+    lst = listing if isinstance(listing, dict) else {}
     report = {"ok": True, "read_only": True, "mode": "answer-import", "metric_version": ANSWER_IMPORT_VERSION,
-              "verdict": verdict, "candidates": sum(1 for tx in cand if not (cache.get(tx) or {}).get("not_ours")),
+              "verdict": verdict, "found_complete": found, "newest_proven": newest["verdict"],
+              "newest_detail": {k: v for k, v in newest.items() if k != "verdict"},
+              "partial_reasons": {"texts_missing": missing, "words_unknown": words_unknown_rows,
+                                  "sources_unread": len(unreadable) + (0 if listing_ok else 1)},
+              "remaining_lookups": not_fetched + failed,
+              "records_used": sum(1 for tx in rec_by_tx if tx in cand),
+              "as_of": now_iso or datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat(),
+              "listing_as_of": lst.get("as_of"), "listing_checkpoint_height": lst.get("checkpoint_height"),
+              "candidates": sum(1 for tx in cand if not (cache.get(tx) or {}).get("not_ours")),
               "selected": len(picked), "with_text": len(rows), "missing_text": missing,
               "not_fetched": not_fetched, "fetch_failed": failed, "no_text": no_text, "not_ours": not_ours,
               "fetched": fetched, "budget": budget, "no_words_epochs": no_words,
               "covered_epochs": [min(eps), max(eps)] if eps else None,
               "closes_read": [cl[0], cl[-1]] if cl else None, "closes_unreadable": unreadable,
               "listing": "ok" if listing_ok else "unavailable", "notes": notes,
-              "note": ("PASS only when the newest selected answers all have text and seed words and every source was "
-                       "read; otherwise PARTIAL (or UNKNOWN with nothing recovered). Keyless and read-only; never "
-                       "prints an address or a txid.")}
+              "note": ("PASS only when both hold: found_complete (the selected answers all have text and seed words "
+                       "and every source was read) and newest_proven (the close range and the explorer window leave no "
+                       "gap where a newer answer of yours could hide); otherwise PARTIAL (or UNKNOWN with nothing "
+                       "recovered). Keyless and read-only; never prints an address or a txid.")}
     return report, rows, cache
+
+
+def _listing_floor(listing) -> int:
+    """Lowest epoch from which the explorer address listing is complete, or None. An explicit window field wins;
+    otherwise the listing is newest-first and may be cut by a window or a count, so only epochs strictly newer than
+    the oldest listed tx are proven listed (ties at that epoch may have been cut)."""
+    if not isinstance(listing, dict):
+        return None
+    for k in ("window_from_epoch", "from_epoch"):
+        if isinstance(listing.get(k), int):
+            return listing[k]
+    eps = [t.get("epoch") for t in (listing.get("txs") or []) if isinstance(t, dict) and isinstance(t.get("epoch"), int)]
+    return (min(eps) + 1) if eps else None
+
+
+def newest_coverage(closes: list, address: str, listing, listing_ok: bool, unreadable: list, picked: list,
+                    unpicked: list, cand: dict, cache: dict, rec_by_tx: dict, last: int) -> dict:
+    """Pure (SUGGESTIONS #238). Is the selected set provably your newest `last` answers? Answers settled inside the
+    contiguous close range [c0, c1] are all in basis.settled (from == you), so every answer from epoch c0 on is either
+    there or still pending at c1, or in an epoch after c1. Pending rows carry no author, so each epoch >= c0 that
+    has pending rows at c1 (by since), and each open epoch after c1, must be inside the explorer window or have a
+    verified answer-time record (txid seen in the ledger as yours); otherwise a newer answer could be hidden there.
+    PASS needs that, `last` answers selected, all with known epochs >= c0, and no unpicked answer newer than them.
+    Assumes at most one answer per address per epoch (the challenge `answered` flag)."""
+    reasons, gap = [], []
+    cl = sorted({int(e["epoch"]) for e in (closes or []) if isinstance(e, dict) and isinstance(e.get("epoch"), int)})
+    out = {"verdict": "UNKNOWN", "proven_from_epoch": None, "listing_floor": None, "gap_epochs": [], "reasons": reasons}
+    if not cl:
+        reasons.append("no close record was read")
+        return out
+    c0, c1 = cl[0], cl[-1]
+    out["proven_from_epoch"] = c0
+    holes = sorted(set(range(c0, c1 + 1)) - set(cl))
+    if holes or unreadable:
+        reasons.append(f"close range E{c0}-E{c1} has {len(holes) + len(unreadable or [])} unread close(s)")
+    floor = _listing_floor(listing) if listing_ok else None
+    out["listing_floor"] = floor
+    last_close = next(e for e in closes if isinstance(e, dict) and e.get("epoch") == c1)
+    pend = ((last_close.get("basis") or {}).get("pending") or {}) if isinstance(last_close.get("basis"), dict) else {}
+    pend_keys = {norm_txid(k) for k in pend}
+    sinces = {v.get("since") for v in pend.values() if isinstance(v, dict) and isinstance(v.get("since"), int)}
+    unknown_since = sum(1 for v in pend.values() if not (isinstance(v, dict) and isinstance(v.get("since"), int)))
+    watch = sorted({e for e in sinces if e >= c0} | {c1 + 1})          # epochs where an unseen pending/open answer could be
+    verified = set()
+    for tx, r in (rec_by_tx or {}).items():
+        ent = (cache or {}).get(tx) or {}
+        seen = ("close" in (cand.get(tx) or {}).get("via", []) or "listing" in (cand.get(tx) or {}).get("via", [])
+                or tx in pend_keys or (ent.get("text") and not ent.get("not_ours")))
+        if seen and isinstance(r.get("epoch"), int):
+            verified.add(r["epoch"])
+    for e in watch:
+        if floor is not None and e >= floor:
+            continue
+        if e in verified:
+            continue
+        gap.append(e)
+    out["gap_epochs"] = gap
+    if gap:
+        where = "explorer listing unavailable" if not listing_ok else (
+            "explorer window not known" if floor is None else f"explorer window starts at E{floor}")
+        reasons.append(f"{len(gap)} epoch(s) where a newer answer could be hidden ({where}, no verified answer-time "
+                       f"record): E{', E'.join(str(g) for g in gap[:8])}" + (" ..." if len(gap) > 8 else ""))
+    if unknown_since:
+        reasons.append(f"{unknown_since} pending row(s) at E{c1} without a since epoch")
+    eps = []
+    no_epoch = 0
+    for _, tx, ent in picked:
+        ep = (ent or {}).get("epoch") if isinstance((ent or {}).get("epoch"), int) else (cand.get(tx) or {}).get("epoch")
+        if isinstance(ep, int):
+            eps.append(ep)
+        else:
+            no_epoch += 1
+    if no_epoch:
+        reasons.append(f"epoch unknown for {no_epoch} selected answer(s) (text not fetched yet)")
+    if len(picked) < max(1, int(last)):
+        reasons.append(f"only {len(picked)} of {int(last)} found; answers older than E{c0} are outside the close range "
+                       "and not proven absent (raise --closes)")
+    elif eps and min(eps) < c0:
+        reasons.append(f"{sum(1 for e in eps if e < c0)} selected answer(s) are older than E{c0}, where unseen answers "
+                       "could sit between them (raise --closes)")
+    if eps:
+        lo = min(eps)
+        newer = 0
+        for tx in unpicked:
+            c = cand.get(tx) or {}
+            ent = (cache or {}).get(tx) or {}
+            ep = ent.get("epoch") if isinstance(ent.get("epoch"), int) else c.get("epoch")
+            if not isinstance(ep, int) and isinstance(c.get("settled_close"), int):
+                ep = c["settled_close"] - 1
+            if not isinstance(ep, int) or ep > lo:
+                newer += 1
+        if newer:
+            reasons.append(f"{newer} answer(s) outside the selection may be newer than E{lo}")
+    out["verdict"] = "PASS" if not reasons else "PARTIAL"
+    return out
 
 
 def merge_answer_priors(log_rows: list, ledger_rows: list) -> list:
@@ -10604,9 +10808,11 @@ def run_answer_import(address: str, log_rows: list, n_closes: int = ANSWER_IMPOR
             listing, listing_ok = None, False
     cache = load_answer_import_cache(address) if use_cache else {}
     words = {r["epoch"]: r["words"] for r in (log_rows or []) if r.get("words") and isinstance(r.get("epoch"), int)}
+    records = [{"epoch": r.get("epoch"), "txid": r["txid"], "words": r.get("words") or []}
+               for r in (log_rows or []) if r.get("txid")] + load_answer_records()
     fetch = None if offline else (lambda tx: _ai_get(f"/api/explorer/tx/{tx}"))
     report, rows, cache = import_answer_history(address, closes, listing, fetch, cache, words, last=last, budget=budget,
-                                                closes_unreadable=unreadable, listing_ok=listing_ok)
+                                                closes_unreadable=unreadable, listing_ok=listing_ok, records=records)
     report["offline"] = offline
     if use_cache:
         save_answer_import_cache(address, cache)
@@ -10614,14 +10820,26 @@ def run_answer_import(address: str, log_rows: list, n_closes: int = ANSWER_IMPOR
 
 
 def _ai_print(r: dict) -> None:
-    print(f"answer-check --import ({r['metric_version']}): {r['verdict']}")
+    print(f"answer-check --import ({r['metric_version']}): {r['verdict']}  "
+          f"(found and complete: {r['found_complete']}; newest {r['selected'] if r['newest_proven'] == 'PASS' else 'N'} "
+          f"proven covered: {r['newest_proven']})")
     print(f"  your answers found: {r['candidates']} (close records" + (f" E{r['closes_read'][0]}-E{r['closes_read'][1]}"
           if r["closes_read"] else "") + f", explorer listing {r['listing']}, local cache)")
     print(f"  newest {r['selected']}: {r['with_text']} with text"
           + (f" (E{r['covered_epochs'][0]}-E{r['covered_epochs'][1]})" if r["covered_epochs"] else "")
           + f", {r['missing_text']} missing; {r['fetched']} explorer/tx GET(s) this run (budget {r['budget']})")
+    pr = r["partial_reasons"]
+    if r["verdict"] != "PASS":
+        print(f"  why not PASS: {pr['texts_missing']} text(s) missing, {pr['words_unknown']} answer(s) with seed words "
+              f"unknown, {pr['sources_unread']} source(s) unread; {r['remaining_lookups']} explorer/tx lookup(s) left to "
+              "full text coverage" + (" (none left: re-running --import won't change the text count)"
+                                      if not r["remaining_lookups"] else ""))
+    if r.get("records_used"):
+        print(f"  answer-time records used: {r['records_used']}")
     for n in r["notes"]:
         print(f"  {n}")
+    print(f"  as of {r['as_of']}" + (f"; explorer listing as of {r['listing_as_of']}" if r.get("listing_as_of") else "")
+          + (f", checkpoint height {r['listing_checkpoint_height']}" if r.get("listing_checkpoint_height") is not None else ""))
     print(f"  {r['note']}")
 
 
@@ -10630,6 +10848,41 @@ def cmd_answer_check(args: argparse.Namespace) -> None:
     def fail(msg):
         print(json.dumps({"ok": False, "error": msg}) if args.json else f"answer-check: {msg}")
         sys.exit(2)
+    rec_args = getattr(args, "record", None)
+    if rec_args:
+        try:
+            r_ep = int(rec_args[0])
+        except (TypeError, ValueError):
+            fail("--record EPOCH TXID: EPOCH must be a number")
+        if len(norm_txid(rec_args[1])) != 64:
+            fail("--record EPOCH TXID: TXID must be the full 64-character hex answer txid")
+        words = [w.strip() for w in (args.words or "").split(",") if w.strip()]
+        ch = None
+        if not words:
+            me = (args.address or local_address() or "").strip()
+            if not me or not _POA_ADDR_RE.match(me):
+                fail("--record needs your address to read the challenge words (pass --address or set POA_ADDRESS / "
+                     "~/.poa/address), or pass --words; it is never printed")
+            try:
+                ch = api_call("GET", f"/api/challenge/{me}", need_key=False, timeout=min(int(args.timeout), 30), retries=1)
+            except Exception:
+                ch = None
+        made = make_answer_record(r_ep, rec_args[1], challenge=ch, words=words)
+        if not made.get("ok"):
+            fail(made["error"])
+        append_answer_record(made["record"])
+        rec = made["record"]
+        res = {"ok": True, "mode": "answer-record", "epoch": rec["epoch"], "words": rec["words"],
+               "words_source": rec["words_source"], "ts": rec["ts"], "file": _ai_records_path().name, "note": made["note"]}
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"answer-check --record: E{rec['epoch']} recorded at {rec['ts']} with "
+                  + (f"{len(rec['words'])} seed word(s) ({rec['words_source']})" if rec["words"] else "no seed words")
+                  + f" in $POA_HOME/{_ai_records_path().name} (0600, local only)")
+            if made["note"]:
+                print(f"  note: {made['note']}")
+        return
     log_path = pathlib.Path(args.log).expanduser() if args.log else ANSWERS_LOG
     log_rows = answer_log_rows(log_path)
     imp = getattr(args, "import_history", False)
@@ -10664,7 +10917,8 @@ def cmd_answer_check(args: argparse.Namespace) -> None:
         r = answer_check(draft, log_rows, words=words, last=args.last, strict_words=led)
         r["log_present"] = log_path.is_file()
         if coverage:
-            r["coverage"] = {k: coverage[k] for k in ("metric_version", "verdict", "selected", "with_text", "missing_text",
+            r["coverage"] = {k: coverage[k] for k in ("metric_version", "verdict", "found_complete", "newest_proven",
+                                                       "selected", "with_text", "missing_text",
                                                        "covered_epochs", "no_words_epochs", "notes")}
         if args.json:
             print(json.dumps(r, indent=2))
@@ -11808,7 +12062,7 @@ def run_reopen(args: argparse.Namespace) -> tuple:
                 if res.get("landed"):
                     handoff_append(log_path, args.node, epoch, "ANSWERED", "reopen: read back ok", words)
                     with ANSWERS_LOG.open("a", encoding="utf-8") as fp:
-                        fp.write(f"{datetime.datetime.now(datetime.timezone.utc).isoformat()}\tchain={MAINNET_CHAIN_ID}\tepoch={epoch}\twords={','.join(words)}\t{text}\n")
+                        fp.write(answers_log_line(epoch, words, text, txid=res.get("txid")))
                 elif res.get("how") == "halted":
                     handoff_append(log_path, args.node, epoch, "FAILED", "reopen: HTTP 503 temporarily halted (API hardening) on /api/hosted/answer; staged answer not landed, will send when halt lifts", words)
                 if args.git_sync:
@@ -13182,6 +13436,7 @@ def main() -> None:
     p_ac.add_argument("--closes", type=int, default=ANSWER_IMPORT_CLOSES, help="--import: newest close records to read for your settled rows (default 30, max 60)")
     p_ac.add_argument("--budget", type=int, default=ANSWER_IMPORT_BUDGET, help="--import: explorer/tx GETs per run at most (default 40, max 200; texts are cached)")
     p_ac.add_argument("--offline", action="store_true", help="--import: no request at all; use close-cache and the answer-import cache only")
+    p_ac.add_argument("--record", nargs=2, default=None, metavar=("EPOCH", "TXID"), help="Right after your own submit (hosted lanes): append an answer-time record (epoch, seed words from a keyless /api/challenge/<address> read for that epoch or --words, answer txid, time) to $POA_HOME/answer-records.jsonl (0600); --import uses it to fill words and to cover pending answers outside the explorer window (SUGGESTIONS #238). Sends nothing; never prints the txid or address")
 
     p_mcr = sub.add_parser("mcr", help="Keyless, advisory: per-grader dissent rate and minority-correct rate (MCR) on contested settled rows from public /api/settled jury flags (SUGGESTIONS #156); never a gate, never prints an address")
     p_mcr.add_argument("--address", default="", help="poa1... address for your own row (default $POA_ADDRESS or ~/.poa/address; optional); never printed")
@@ -13559,8 +13814,9 @@ def main() -> None:
             if sub_res.get("landed") and sub_res.get("how") not in ("sent_before",):
                 POA_DIR.mkdir(parents=True, exist_ok=True)
                 ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                ans_tx = sub_res.get("txid") or ((sub_res.get("confirm") or {}).get("evidence") or {}).get("txid")
                 with ANSWERS_LOG.open("a", encoding="utf-8") as fp:
-                    fp.write(f"{ts}\tchain={MAINNET_CHAIN_ID}\tepoch={epoch}\twords={','.join(ch.get('words', []))}\t{text}\n")
+                    fp.write(answers_log_line(epoch, ch.get("words", []), text, txid=ans_tx, ts=ts))
             print(json.dumps(sub_res, indent=2, default=str))
             if isinstance(sub_res.get("result"), dict):
                 print_notice(sub_res["result"])

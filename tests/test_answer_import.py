@@ -58,11 +58,14 @@ class Pure(unittest.TestCase):
         words = {180: ["vault", "nebula", "dawn"], 185: ["frame", "round", "seed"], 193: ["bond", "cluster", "months"],
                  197: ["frame", "round", "seed"]}
         rep, rows, cache = poa.import_answer_history(ADDR, closes(), LISTING, fetch, {}, words)
-        self.assertEqual(rep["verdict"], "PASS")
+        self.assertEqual(rep["found_complete"], "PASS")
+        # #238: 4 found of the newest 30, two of them older than the E194-E196 close range, so "newest 30" is
+        # not proven and the overall verdict is PARTIAL (tests/test_answer_coverage.py covers the PASS case)
+        self.assertEqual((rep["verdict"], rep["newest_proven"]), ("PARTIAL", "PARTIAL"))
         self.assertEqual([r["epoch"] for r in rows], [180, 185, 193, 197])   # ledger order, oldest first
         self.assertEqual(rep["covered_epochs"], [180, 197])
         rep2, _, _ = poa.import_answer_history(ADDR, closes(), LISTING, fetch, {}, {193: ["bond", "cluster", "months"]})
-        self.assertEqual(rep2["verdict"], "PARTIAL")                         # missing seed words -> never PASS
+        self.assertEqual(rep2["found_complete"], "PARTIAL")                  # missing seed words -> never PASS
         self.assertEqual(rep2["no_words_epochs"], [180, 185, 197])
         blob = json.dumps(rep)
         self.assertNotIn(ADDR, blob)
@@ -218,7 +221,7 @@ class Command(unittest.TestCase):
         self.assertEqual(cm.exception.code, 2)
 
     def test_version(self):
-        self.assertEqual(poa.KIT_VERSION, "1.9.44")
+        self.assertEqual(poa.KIT_VERSION, "1.9.45")
 
 
 if __name__ == "__main__":
