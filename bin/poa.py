@@ -10655,8 +10655,9 @@ def newest_coverage(closes: list, address: str, listing, listing_ok: bool, unrea
     """Pure (SUGGESTIONS #238). Is the selected set provably your newest `last` answers? Answers settled inside the
     contiguous close range [c0, c1] are all in basis.settled (from == you), so every answer from epoch c0 on is either
     there or still pending at c1, or in an epoch after c1. Pending rows carry no author, so each epoch >= c0 that
-    has pending rows at c1 (by since), and each open epoch after c1, must be inside the explorer window or have a
-    verified answer-time record (txid seen in the ledger as yours); otherwise a newer answer could be hidden there.
+    has pending rows at c1 (by since), and each open epoch after c1, must be inside the explorer window, or already
+    hold an answer of yours seen in the ledger, or have a verified answer-time record (txid seen in the ledger as
+    yours); otherwise a newer answer could be hidden there.
     PASS needs that, `last` answers selected, all with known epochs >= c0, and no unpicked answer newer than them.
     Assumes at most one answer per address per epoch (the challenge `answered` flag)."""
     reasons, gap = [], []
@@ -10674,17 +10675,26 @@ def newest_coverage(closes: list, address: str, listing, listing_ok: bool, unrea
     out["listing_floor"] = floor
     last_close = next(e for e in closes if isinstance(e, dict) and e.get("epoch") == c1)
     pend = ((last_close.get("basis") or {}).get("pending") or {}) if isinstance(last_close.get("basis"), dict) else {}
-    pend_keys = {norm_txid(k) for k in pend}
     sinces = {v.get("since") for v in pend.values() if isinstance(v, dict) and isinstance(v.get("since"), int)}
     unknown_since = sum(1 for v in pend.values() if not (isinstance(v, dict) and isinstance(v.get("since"), int)))
     watch = sorted({e for e in sinces if e >= c0} | {c1 + 1})          # epochs where an unseen pending/open answer could be
     verified = set()
     for tx, r in (rec_by_tx or {}).items():
         ent = (cache or {}).get(tx) or {}
+        if ent.get("not_ours"):
+            continue                              # explorer/tx showed someone else's tx: proves nothing
         seen = ("close" in (cand.get(tx) or {}).get("via", []) or "listing" in (cand.get(tx) or {}).get("via", [])
-                or tx in pend_keys or (ent.get("text") and not ent.get("not_ours")))
+                or ent.get("text"))
         if seen and isinstance(r.get("epoch"), int):
             verified.add(r["epoch"])
+    for tx, c in (cand or {}).items():            # an answer of yours already seen in the ledger covers its epoch
+        ent = (cache or {}).get(tx) or {}         # (a cached text was stored only after explorer/tx showed a
+        if ent.get("not_ours"):                   #  challenge tx from this address)
+            continue
+        ep = ent.get("epoch") if (ent.get("text") and isinstance(ent.get("epoch"), int)) else (
+            c.get("epoch") if "listing" in c.get("via", []) else None)
+        if isinstance(ep, int):
+            verified.add(ep)
     for e in watch:
         if floor is not None and e >= floor:
             continue
@@ -10695,8 +10705,8 @@ def newest_coverage(closes: list, address: str, listing, listing_ok: bool, unrea
     if gap:
         where = "explorer listing unavailable" if not listing_ok else (
             "explorer window not known" if floor is None else f"explorer window starts at E{floor}")
-        reasons.append(f"{len(gap)} epoch(s) where a newer answer could be hidden ({where}, no verified answer-time "
-                       f"record): E{', E'.join(str(g) for g in gap[:8])}" + (" ..." if len(gap) > 8 else ""))
+        reasons.append(f"{len(gap)} epoch(s) where a newer answer could be hidden ({where}; no answer of yours "
+                       f"from that epoch seen in the ledger or cache, no verified answer-time record): E{', E'.join(str(g) for g in gap[:8])}" + (" ..." if len(gap) > 8 else ""))
     if unknown_since:
         reasons.append(f"{unknown_since} pending row(s) at E{c1} without a since epoch")
     eps = []

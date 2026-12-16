@@ -69,8 +69,8 @@ class Coverage(unittest.TestCase):
         self.assertEqual(rep["with_text"], 30)
         self.assertEqual(rep["newest_proven"], "PARTIAL")            # ...but a newer pending answer could hide at E170
         self.assertEqual(rep["verdict"], "PARTIAL")
-        self.assertIn(170, rep["newest_detail"]["gap_epochs"])
-        self.assertIn(165, rep["newest_detail"]["gap_epochs"])
+        self.assertEqual(rep["newest_detail"]["gap_epochs"], [170])
+        # the other pending row (since E165) can't be ours: our E165 answer is already seen settled in E166
         self.assertEqual(rep["newest_detail"]["listing_floor"], 171)
         self.assertTrue(any("newer answer could be hidden" in n for n in rep["notes"]))
 
@@ -109,15 +109,28 @@ class Coverage(unittest.TestCase):
         self.assertEqual(rep["verdict"], "PARTIAL")
 
     def test_cached_answer_filling_gap_must_be_verified(self):
-        # a cached text alone (no record, no ledger sighting) does not prove the gap epoch is covered
+        # a cached text is stored only after explorer/tx showed a challenge tx from this address, so an earlier
+        # run's cached E170 answer (now outside the explorer window) covers E170 without a record
         cache = {NEW: {"epoch": 170, "ts": 1170, "text": text(170)}}
         rep, rows, _ = run(herbie(), LIST_LATE, cache=cache)
-        self.assertIn(170, rep["newest_detail"]["gap_epochs"])
+        self.assertEqual(rows[-1]["epoch"], 170)
+        self.assertEqual(rep["newest_detail"]["gap_epochs"], [])
+        self.assertEqual(rep["newest_proven"], "PASS")
+        # an entry the explorer showed was someone else's proves nothing, and neither does a record for it
+        bad = {NEW: {"not_ours": True}}
+        rep, rows, _ = run(herbie(), LIST_LATE, cache=bad, records=[{"epoch": 170, "txid": NEW, "words": WORDS(170)}])
+        self.assertEqual(rep["newest_detail"]["gap_epochs"], [170])
         self.assertEqual(rep["newest_proven"], "PARTIAL")
-        # the same cached answer with its answer-time record (txid known as ours from the explorer fetch) does
-        rep, rows, _ = run(herbie(), LIST_LATE, cache=cache, records=[{"epoch": 170, "txid": NEW, "words": WORDS(170)}])
-        self.assertNotIn(170, rep["newest_detail"]["gap_epochs"])
-        self.assertIn(165, rep["newest_detail"]["gap_epochs"])      # another pending epoch is still unproven
+
+    def test_pending_epoch_without_a_known_answer_stays_a_gap(self):
+        # drop our E165 answer from the ledger: the E165 pending row could now be ours and newer than E141..
+        cl = herbie(with_165=True)
+        for c in cl:
+            c["basis"]["settled"] = [r for r in c["basis"]["settled"] if r["answer"] != TX(165)]
+        rec = [{"epoch": 170, "txid": NEW, "words": WORDS(170)}]
+        rep, _, _ = run(cl, LIST_LATE, records=rec, last=20)
+        self.assertEqual(rep["newest_detail"]["gap_epochs"], [165])
+        self.assertEqual(rep["newest_proven"], "PARTIAL")
 
     def test_listing_unavailable_and_close_holes(self):
         rep, _, _ = run(herbie(), None, listing_ok=False, last=29)
