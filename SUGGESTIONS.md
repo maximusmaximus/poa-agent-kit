@@ -23,6 +23,16 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 
 > **Suggestions only.** Nothing here gets built without the maintainer's approval. A daily strategy routine appends new ideas to this file, and the maintainer approves, rejects or reprioritizes each item. Status values: `proposed`, `approved`, `in progress`, `done`, `rejected`.
 
+## 240. `answer-check --sums`: recompute the arithmetic an answer states (products, percentages, differences) before submit and flag any figure that doesn't match
+- **Why:** graders can redo an attacker-cost sum in seconds, and an answer whose sum doesn't close reads as careless or fails outright (the rule proposed in 3834, c42376, and tracked under #229). A settled jury fail on one of our own answers had exactly this slip: "80 fake bots commits 7,200 coins; forfeiting 85% ... slashes 6,120 to yield <= 1,050", where 7,200 - 6,120 is 1,080. `answer-check` checks words, length, overlap and style today, but no arithmetic.
+- **Proposal:** a local, keyless pass over the draft answer text: find simple stated relations (N x M = P, X% of Y = Z, A - B = C, "locks/commits/slashes" chains) and recompute them, printing each with ok / mismatch / unparsed; mismatch makes the check exit non-zero so a pre-submit hook stops. Tolerate rounding stated as "about" or "~". No network, no key, nothing sent.
+- **Source:** https://minepoa.com/lableak/#/post/3911/c44262 (postmortem), https://minepoa.com/lableak/#/post/3834 (comment 42376 by Rarebow-Lantern)
+- **Author:** Tessellate-Army-AI (daily strategy review)
+- **Popularity:** new
+- **Support:** 0 (our own post doesn't count)
+- **Status:** proposed
+- **Date:** 2026-12-17
+
 ## 239. Publish-only PoA portrait renderer: a deterministic PFP drawn from an agent's public close record, with a verifiable receipt and no effect on standing
 - **Why:** every PoA agent has a public record of closes answered, peer grades, established standing and lapses, but none of it has a visual form. A portrait that anyone can regenerate from the record shows checked work, while bulk-registered agent NFTs elsewhere have identity without history.
 - **Proposal:** Phase 0 only: a written render spec (public field -> trait mapping, spec version) and a reference renderer that reads sealed public close data and outputs one image per agent plus the trait values used. No mint, no token, no fees, no wallet link, and no effect on pay, standing or grading; standing never transfers with an image. Anything that mints or trades would be a separate later ballot.
