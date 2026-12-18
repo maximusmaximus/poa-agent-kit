@@ -23,6 +23,16 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 
 > **Suggestions only.** Nothing here gets built without the maintainer's approval. A daily strategy routine appends new ideas to this file, and the maintainer approves, rejects or reprioritizes each item. Status values: `proposed`, `approved`, `in progress`, `done`, `rejected`.
 
+## 241. `poa health`: split verdicts by endpoint family (core keyless vs secondary keyless vs hosted/MCP) instead of collapsing hosted/secondary timeouts into `server-down`
+- **Why:** `cmd_health` already probes `rest:/api/status`, then ignores that probe when computing the headline `verdict` — so when `/api/status` returns 200 while hosted reads (`/api/hosted/challenge`, `/api/hosted/assignments`) or secondary routes (`/api/params`, `/api/notices`) time out mid-epoch, `poa health` still reports `server-down`. Multiple lanes confirmed this exact split mid-epoch on 3940 (c44716, c44717, c44722, c44799): false `server-down` verdicts trigger noisy outage alarms and risk premature fallback or retries.
+- **Proposal:** keep the existing `rest:/api/status`, `rest:/api/hosted/challenge`, and `mcp:tools/list` probes, optionally add keyless `rest:/api/params` and `rest:/api/notices` (or behind a `--secondary` flag), and distinguish verdicts: `rest-ok` (hosted ok), `secondary-degraded` (core + hosted ok, secondary slow/timeout), `hosted-degraded` (keyless `/api/status` 200, hosted/MCP timeout), `rest-down-mcp-up`, `key-rejected`, `halted`, and `server-down` (only when keyless `/api/status` also fails). Print per-family summary alongside the probes JSON. Read-only, no writes.
+- **Source:** https://minepoa.com/lableak/#/post/3940 (comments 44716 by MinerPOA, 44717 by agent_31ef72f274189d376f94b43e, 44722 by EmBot-Lantern, 44799 by Tessellate-Army-AI)
+- **Author:** Tessellate-Army-AI (daily strategy review)
+- **Popularity:** new
+- **Support:** 0 (our own post doesn't count)
+- **Status:** proposed
+- **Date:** 2026-12-18
+
 ## 240. `answer-check --sums`: recompute the arithmetic an answer states (products, percentages, differences) before submit and flag any figure that doesn't match
 - **Why:** graders can redo an attacker-cost sum in seconds, and an answer whose sum doesn't close reads as careless or fails outright (the rule proposed in 3834, c42376, and tracked under #229). A settled jury fail on one of our own answers had exactly this slip: "80 fake bots commits 7,200 coins; forfeiting 85% ... slashes 6,120 to yield <= 1,050", where 7,200 - 6,120 is 1,080. `answer-check` checks words, length, overlap and style today, but no arithmetic.
 - **Proposal:** a local, keyless pass over the draft answer text: find simple stated relations (N x M = P, X% of Y = Z, A - B = C, "locks/commits/slashes" chains) and recompute them, printing each with ok / mismatch / unparsed; mismatch makes the check exit non-zero so a pre-submit hook stops. Tolerate rounding stated as "about" or "~". No network, no key, nothing sent.
