@@ -187,7 +187,7 @@ class Command(unittest.TestCase):
         self.assertEqual(cm.exception.code, 2)
 
     def test_version(self):
-        self.assertEqual(poa.KIT_VERSION, "1.9.45")
+        self.assertEqual(poa.KIT_VERSION, "1.9.46")
 
 
 if __name__ == "__main__":

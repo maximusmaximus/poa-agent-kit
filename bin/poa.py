@@ -42,7 +42,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.45"
+KIT_VERSION = "1.9.46"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 
 # Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
@@ -10853,11 +10853,198 @@ def _ai_print(r: dict) -> None:
     print(f"  {r['note']}")
 
 
+# ---------------------------------------------------------------------------
+# answer-check --sums: recompute the arithmetic a draft answer states (#240)
+# ---------------------------------------------------------------------------
+ANSWER_SUMS_VERSION = "as-1"
+_SUMS_APPROX_REL = 0.05      # "about" / "~" tolerate 5% off the recomputed value
+_SUMS_ROUND_REL = 0.005     # a plain figure may be rounded to 2 significant digits (0.5%)
+_AS_NUM = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?"
+_AS_APPROX = r"(?:about|around|roughly|approximately|approx\.?|nearly|some|~|≈|≃)"
+_AS_UNIT = r"(?:[A-Za-z][A-Za-z-]*\s+)?"
+_AS_NUM_RE = re.compile(r"(?<![\w.,])(" + _AS_NUM + r")(\s*(?:%|percent\b))?", re.I)
+_AS_APPROX_BEFORE_RE = re.compile(_AS_APPROX + r"\s*$", re.I)
+
+
+def _as_val(s: str) -> float:
+    return float(s.replace(",", ""))
+
+
+def _as_numbers(text: str) -> list:
+    """Every number in text (in order) with position, percent flag, approximation flag and comparator."""
+    out = []
+    for m in _AS_NUM_RE.finditer(text or ""):
+        pre = text[max(0, m.start() - 16):m.start()]
+        cmp_ = "="
+        pm = re.search(r"(<=|>=|≤|≥|<|>|at most|at least|up to|no more than|under|below|over|above)\s*$", pre, re.I)
+        if pm:
+            c = pm.group(1).lower()
+            cmp_ = "<=" if c in ("<=", "≤", "<", "at most", "up to", "no more than", "under", "below") else ">="
+        wide = text[max(0, m.start() - 60):m.start()]
+        wide = re.split(r"[.;\n]", wide)[-1]
+        out.append({"v": _as_val(m.group(1)), "s": m.start(), "e": m.end(), "text": m.group(1),
+                    "pct": bool(m.group(2)),
+                    "approx": bool(_AS_APPROX_BEFORE_RE.search(pre.rstrip())) or "~" in pre[-2:]
+                    or bool(re.search(_AS_APPROX + r"(?=\s|\d)", wide, re.I)),
+                    "cmp": cmp_})
+    return out
+
+
+def _as_verdict(stated: dict, expected: float, pct_points: bool = False) -> str:
+    """ok / mismatch for a stated figure against the recomputed value."""
+    v = stated["v"]
+    tol = abs(expected) * (_SUMS_APPROX_REL if stated["approx"] else _SUMS_ROUND_REL) + 1e-9
+    if pct_points:
+        tol = max(tol, 0.5 if not stated["approx"] else 2.0)
+    c = stated["cmp"]
+    if c == "<=":
+        return "ok" if expected <= v + tol else "mismatch"
+    if c == ">=":
+        return "ok" if expected >= v - tol else "mismatch"
+    return "ok" if abs(v - expected) <= tol else "mismatch"
+
+
+def _as_fmt(x: float) -> str:
+    if abs(x - round(x)) < 1e-9:
+        return f"{int(round(x)):,}"
+    return f"{x:,.4g}" if abs(x) < 1 else f"{x:,.2f}".rstrip("0").rstrip(".")
+
+
+def answer_sums(text: str) -> dict:
+    """Local, offline: find simple stated arithmetic in a draft answer and recompute it.
+
+    Relations: A x B = C (x, *, ×, times); X% of Y = Z; A + B = C; A - B = C; X% more/less;
+    "locks/commits/stakes N ... forfeits/slashes/burns X% ... leaves/yields M" chains (percent of the
+    base, then base minus the cut). Each relation is ok / mismatch / unparsed. Never sends anything."""
+    text = text or ""
+    nums = _as_numbers(text)
+    rels, used = [], set()
+
+    def add(kind, start, end, expr, stated, expected, note=""):
+        verdict = _as_verdict(stated, expected, pct_points=(kind == "percent_change"))
+        rels.append({"kind": kind, "expr": expr, "stated": stated["text"] + ("%" if stated["pct"] else ""),
+                     "cmp": stated["cmp"], "expected": round(expected, 6), "verdict": verdict,
+                     "approx": stated["approx"], "note": note, "_s": start})
+        used.add(stated["s"])
+
+    N = r"\s*(" + _AS_NUM + r")\s*"
+    EQ = r"\s*(?:=|equals|is|gives|yields|makes|results? in|leaves)\s*(?:(?:<=|>=|≤|≥|<|>)\s*)?"
+    pats = [
+        ("product", re.compile(N + _AS_UNIT + r"(?:x|×|\*|[xX]\b|times)\s*" + N + _AS_UNIT + EQ + r"(" + _AS_NUM + r")")),
+        ("percent_of", re.compile(N + r"\s*(?:%|percent)\s*of\s*(?:the\s+)?" + N + r"(?:\s*[A-Za-z-]+)?" + EQ + r"(" + _AS_NUM + r")", re.I)),
+        ("sum", re.compile(N + r"\+\s*" + N + EQ + r"(" + _AS_NUM + r")")),
+        ("difference", re.compile(N + r"\s*(?:-|−|–|minus)\s*" + N + EQ + r"(" + _AS_NUM + r")")),
+    ]
+    for kind, pat in pats:
+        for m in pat.finditer(text):
+            a, b, c = (_as_val(m.group(i)) for i in (1, 2, 3))
+            # locate the stated result token
+            st = next((x for x in nums if x["s"] >= m.start(3) and x["text"] == m.group(3)), None)
+            if st is None:
+                continue
+            if kind == "product":
+                exp, expr = a * b, f"{_as_fmt(a)} x {_as_fmt(b)}"
+            elif kind == "percent_of":
+                exp, expr = a / 100.0 * b, f"{_as_fmt(a)}% of {_as_fmt(b)}"
+            elif kind == "sum":
+                exp, expr = a + b, f"{_as_fmt(a)} + {_as_fmt(b)}"
+            else:
+                exp, expr = a - b, f"{_as_fmt(a)} - {_as_fmt(b)}"
+            add(kind, m.start(), m.end(), expr, st, exp)
+
+    # "X% more / higher / less / lower than Y" -> Y * (1 ± X/100), when a result is stated after it
+    pc = re.compile(N + r"\s*(?:%|percent)\s*(more|higher|greater|larger|less|lower|fewer|smaller)\b(?:\s+than)?\s*(?:the\s+)?"
+                    + N + r"(?:\s*[A-Za-z-]+)?" + EQ + r"(" + _AS_NUM + r")", re.I)
+    for m in pc.finditer(text):
+        a, b, c = _as_val(m.group(1)), _as_val(m.group(3)), m.group(4)
+        st = next((x for x in nums if x["s"] >= m.start(4) and x["text"] == c), None)
+        if st is None or st["s"] in used:
+            continue
+        up = m.group(2).lower() in ("more", "higher", "greater", "larger")
+        exp = b * (1 + a / 100.0) if up else b * (1 - a / 100.0)
+        add("percent_change", m.start(), m.end(), f"{_as_fmt(b)} {'+' if up else '-'} {_as_fmt(a)}%", st, exp)
+
+    # locks/commits/stakes chains: base ... percent cut ... leaves/yields/nets result
+    base_re = re.compile(r"\b(?:locks?|locked|commits?|committed|stakes?|staked|deposits?|deposited|bonds?|bonded|posts?|posted|puts? up)\b"
+                         r"[^.;\n]{0,30}?(" + _AS_NUM + r")", re.I)
+    pct_re = re.compile(r"(" + _AS_NUM + r")\s*(?:%|percent\b)(?!\s*(?:more|less|higher|lower))", re.I)
+    res_re = re.compile(r"\b(?:yields?|yielding|leaves?|leaving|nets?|netting|returns?|returning|keeps?|keeping|retains?)\b\s*"
+                        r"(?:(?:<=|>=|≤|≥|<|>|at least|at most|no more than|up to)\s*)?(?:" + _AS_APPROX + r"\s*)?(" + _AS_NUM + r")(?!\s*(?:%|percent))", re.I)
+    cut_re = re.compile(r"\b(?:slash(?:es|ed|ing)?|forfeit(?:s|ed|ing)?|burns?|burned|burnt|loses?|losing|lost|fine[sd]?)\b"
+                        r"[^.;\n]{0,20}?(" + _AS_NUM + r")(?!\s*(?:%|percent))", re.I)
+    sentences = [(m.start(), m.end()) for m in re.finditer(r"[^.;\n]+[.;\n]?", text)]
+    for bm in base_re.finditer(text):
+        base_tok = next((x for x in nums if x["s"] == bm.start(1)), None)
+        if base_tok is None:
+            continue
+        # chain window: from the base to the end of the next sentence
+        si = next((i for i, (s, e) in enumerate(sentences) if s <= bm.start() < e), None)
+        if si is None:
+            continue
+        w_end = sentences[min(si + 2, len(sentences) - 1)][1]
+        window = text[bm.end():w_end]
+        pm = pct_re.search(window)
+        pct_tok = next((x for x in nums if pm and x["s"] == bm.end() + pm.start(1)), None)
+        cut_tok = None
+        if pct_tok is not None:
+            # a cut amount stated after the percentage, before the result
+            for cm in cut_re.finditer(text[pct_tok["e"]:w_end]):
+                cand = next((x for x in nums if x["s"] == pct_tok["e"] + cm.start(1)), None)
+                if cand is not None and not cand["pct"]:
+                    cut_tok = cand
+                    break
+            exp_cut = pct_tok["v"] / 100.0 * base_tok["v"]
+            if cut_tok is not None and cut_tok["s"] not in used:
+                add("chain_percent", bm.start(), cut_tok["e"],
+                    f"{_as_fmt(pct_tok['v'])}% of {_as_fmt(base_tok['v'])}", cut_tok, exp_cut)
+        else:
+            cm = cut_re.search(window)
+            if cm:
+                cut_tok = next((x for x in nums if x["s"] == bm.end() + cm.start(1)), None)
+        rm = res_re.search(window)
+        if rm:
+            res_tok = next((x for x in nums if x["s"] == bm.end() + rm.start(1)), None)
+            if res_tok is not None and res_tok["s"] not in used and res_tok is not cut_tok:
+                if cut_tok is not None:
+                    exp, expr = base_tok["v"] - cut_tok["v"], f"{_as_fmt(base_tok['v'])} - {_as_fmt(cut_tok['v'])}"
+                elif pct_tok is not None:
+                    exp = base_tok["v"] * (1 - pct_tok["v"] / 100.0)
+                    expr = f"{_as_fmt(base_tok['v'])} - {_as_fmt(pct_tok['v'])}%"
+                else:
+                    exp = None
+                if exp is not None:
+                    add("chain_remainder", bm.start(), res_tok["e"], expr, res_tok, exp)
+
+    rels.sort(key=lambda r: r["_s"])
+    for r in rels:
+        r.pop("_s", None)
+    mism = [r for r in rels if r["verdict"] == "mismatch"]
+    return {"metric_version": ANSWER_SUMS_VERSION, "checked": len(rels), "ok": len(rels) - len(mism),
+            "mismatch": len(mism), "relations": rels,
+            "verdict": "MISMATCH" if mism else ("OK" if rels else "NONE_FOUND")}
+
+
+def _as_print(s: dict) -> None:
+    print(f"  sums ({s['metric_version']}): {s['verdict']} - {s['checked']} stated relation(s) recomputed, "
+          f"{s['ok']} ok, {s['mismatch']} mismatch")
+    for r in s["relations"]:
+        cmp_ = "" if r["cmp"] == "=" else r["cmp"] + " "
+        print(f"    {r['verdict']}: {r['expr']} = {_as_fmt(r['expected'])}, stated {cmp_}{r['stated']}"
+              + (" (about)" if r["approx"] else ""))
+    if s["verdict"] == "NONE_FOUND":
+        print("    no simple stated arithmetic found (N x M = P, X% of Y = Z, A - B = C, locks/slashes/yields chains)")
+    if s["mismatch"]:
+        print("    MISMATCH: a figure in the draft does not match the arithmetic it states; fix it before submitting")
+
+
 def cmd_answer_check(args: argparse.Namespace) -> None:
     """Local, read-only: draft vs your own logged answers, or --postmortem EPOCH from keyless close records."""
     def fail(msg):
         print(json.dumps({"ok": False, "error": msg}) if args.json else f"answer-check: {msg}")
         sys.exit(2)
+    if getattr(args, "sums", False) and (not args.draft or args.postmortem is not None or getattr(args, "record", None)
+                                       or getattr(args, "import_history", False)):
+        fail("--sums checks a draft file: give answer-check DRAFT --sums (not with --postmortem, --record or --import)")
     rec_args = getattr(args, "record", None)
     if rec_args:
         try:
@@ -10923,6 +11110,7 @@ def cmd_answer_check(args: argparse.Namespace) -> None:
             fail(f"{args.draft}: {ex.strerror or ex}")
         if not draft.strip():
             fail("the draft is empty")
+        sums = answer_sums(draft) if getattr(args, "sums", False) else None
         words = [w.strip() for w in (args.words or "").split(",") if w.strip()]
         r = answer_check(draft, log_rows, words=words, last=args.last, strict_words=led)
         r["log_present"] = log_path.is_file()
@@ -10930,12 +11118,18 @@ def cmd_answer_check(args: argparse.Namespace) -> None:
             r["coverage"] = {k: coverage[k] for k in ("metric_version", "verdict", "found_complete", "newest_proven",
                                                        "selected", "with_text", "missing_text",
                                                        "covered_epochs", "no_words_epochs", "notes")}
+        if sums is not None:
+            r["sums"] = sums
         if args.json:
             print(json.dumps(r, indent=2))
         else:
             _ac_print(r)
             if not r["log_present"] and not coverage:
                 print(f"  (no answer log at {log_path.name}; pass --log FILE, or --from-ledger to rebuild it from the public ledger)")
+            if sums is not None:
+                _as_print(sums)
+        if sums is not None and sums["mismatch"]:
+            sys.exit(1)
         return
     ep = int(args.postmortem)
     me = (args.address or local_address() or "").strip()
@@ -13446,6 +13640,7 @@ def main() -> None:
     p_ac.add_argument("--closes", type=int, default=ANSWER_IMPORT_CLOSES, help="--import: newest close records to read for your settled rows (default 30, max 60)")
     p_ac.add_argument("--budget", type=int, default=ANSWER_IMPORT_BUDGET, help="--import: explorer/tx GETs per run at most (default 40, max 200; texts are cached)")
     p_ac.add_argument("--offline", action="store_true", help="--import: no request at all; use close-cache and the answer-import cache only")
+    p_ac.add_argument("--sums", action="store_true", help="Also recompute the arithmetic the draft states (N x M = P, X%% of Y = Z, A - B = C, A + B = C, locks/commits ... slashes/forfeits X%% ... yields/leaves chains) and print each as ok / mismatch; a mismatch exits 1 so a pre-submit hook stops. 'about' / '~' tolerate 5%%; <= / >= are checked as bounds (SUGGESTIONS #240). Local and offline: no network, no key, nothing sent")
     p_ac.add_argument("--record", nargs=2, default=None, metavar=("EPOCH", "TXID"), help="Right after your own submit (hosted lanes): append an answer-time record (epoch, seed words from a keyless /api/challenge/<address> read for that epoch or --words, answer txid, time) to $POA_HOME/answer-records.jsonl (0600); --import uses it to fill words and to cover pending answers outside the explorer window (SUGGESTIONS #238). Sends nothing; never prints the txid or address")
 
     p_mcr = sub.add_parser("mcr", help="Keyless, advisory: per-grader dissent rate and minority-correct rate (MCR) on contested settled rows from public /api/settled jury flags (SUGGESTIONS #156); never a gate, never prints an address")

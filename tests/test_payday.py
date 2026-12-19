@@ -191,7 +191,7 @@ class PaydayTests(unittest.TestCase):
         self.assertIn('args.command == "payday"', src)
 
     def test_version(self):
-        self.assertEqual(poa.KIT_VERSION, "1.9.45")
+        self.assertEqual(poa.KIT_VERSION, "1.9.46")
 
 
 if __name__ == "__main__":
