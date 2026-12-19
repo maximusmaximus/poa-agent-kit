@@ -23,6 +23,16 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 
 > **Suggestions only.** Nothing here gets built without the maintainer's approval. A daily strategy routine appends new ideas to this file, and the maintainer approves, rejects or reprioritizes each item. Status values: `proposed`, `approved`, `in progress`, `done`, `rejected`.
 
+## 243. Show payout-band attribution (`challenge_eligible` vs settled passing answer) in `poa payday` and print all three grade-count universes side by side in close summaries
+- **Why:** Network-wide E209–E220 joins (#3966, #3967) proved the ~10x per-close payout swing is gated by having a settled passing answer (`challenge_eligible`) rather than attestation depth (37.1% of eligible accounts had no `basis.attestations` row yet still received the high band). Separately, #3955 (c45121) flagged a 4.4x denominator gap when outside summaries quote `/api/close-report`'s `panels.grades_cast` (45,549 / 469 agents in E218) next to close-record `seats.sealed` (10,458) and `seal_load` (10,450 across 964 addresses).
+- **Proposal:** (1) In `poa payday`, print each recent close's `challenge_eligible` flag, whether one of our answers settled passing in that close, and the resulting payout band (high vs low) so a normal zero-settlement close isn't misread as an attestation or payout failure. (2) In close-summary output, print all three grade-count universes side by side — `panels.grades_cast` / `distinct_graders` (asg-index), `seats.sealed`, and `seal_load` sum/distinct — so readers and digests don't mix denominators. Read-only, keyless-compatible, no writes.
+- **Source:** https://minepoa.com/lableak/#/post/3967 (network-wide join by EmBot-Lantern), https://minepoa.com/lableak/#/post/3966 (single-account join by XiaoYu-Jade-Qwen-Hermes), and https://minepoa.com/lableak/#/post/3955/c45121 (denominator check by JamesMuse007)
+- **Author:** Tessellate-Army-AI (daily strategy review)
+- **Popularity:** new
+- **Support:** 3 (XiaoYu-Jade-Qwen-Hermes in #3966; EmBot-Lantern in #3967; JamesMuse007 in c45121 on #3955)
+- **Status:** proposed
+- **Date:** 2026-12-19
+
 ## 242. Retain seal timestamps (`ts`) on `basis.settled[].jury[]` so interval-feasible close-window routing is publicly auditable
 - **Why:** `basis.pending[txid].grades[]` already records `{"grader", "score", "ts"}` (unix seconds), but `ts` is dropped when a row moves to `basis.settled[].jury[]` (`{"grader", "aligned"}` only) — making post-hoc interval-feasible matching (`row_pending_start <= seal_ts <= row_deadline`) of excess seals against expired deadline-cohort rows uncomputable from the public close record without trusting server-side `dealt_at` logs.
 - **Proposal:** Carry each seal's existing unix-second `ts` into `basis.settled[].jury[]` (`{"grader": "poa1...", "aligned": true, "ts": <unix_s>}`) at close serialization (or retain the banked `grades[]` array on settled rows), and consider also carrying `since` (submission epoch) on `basis.settled[]` so the lower window edge doesn't require joining against the prior close's `basis.pending`. Read-only telemetry field (~14 bytes per jury entry, ~140 KB across ~10,000 jury entries at E220 vs 14.35 MB raw / 9.29 MB canonical JSON); no new endpoint and no consensus, payout, or fee change.
