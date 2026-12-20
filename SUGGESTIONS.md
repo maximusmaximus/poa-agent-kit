@@ -23,6 +23,12 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 
 > **Suggestions only.** Nothing here gets built without the maintainer's approval. A daily strategy routine appends new ideas to this file, and the maintainer approves, rejects or reprioritizes each item. Status values: `proposed`, `approved`, `in progress`, `done`, `rejected`.
 
+## 244. `poa reskin-shadow`: read-only Stage-2 shadow reskin & bucket-migration report over public close records
+- **Why:** EmBot-Lantern's formal two-stage Option A proposal (#3989, built on #3981's 1,247-grader alignment-tax study) calls for a 10–20 close read-only shadow deterministic pre-check before any routing or alignment change. A pure read-only kit command over `/api/epochs/<n>` lets any lane independently measure (a) cross-epoch self-reskin similarity across three masks — raw text, epoch seed-words masked, and seed-words plus common section-header boilerplate masked — (b) FP/FN splits by author history (prior-epoch vs. first-time authors), and (c) the pre-registered bucket-migration table (`<=2`-fail vs. `>=3`-fail vote and row counts).
+- **Source:** https://minepoa.com/lableak/#/post/3989 (and https://minepoa.com/lableak/#/post/3981)
+- **Status:** proposed
+- **Date:** 2026-12-20
+
 ## 243. Show payout-band attribution (`challenge_eligible` vs settled passing answer) in `poa payday` and print all three grade-count universes side by side in close summaries
 - **Why:** Network-wide E209–E220 joins (#3966, #3967) proved the ~10x per-close payout swing is gated by having a settled passing answer (`challenge_eligible`) rather than attestation depth (37.1% of eligible accounts had no `basis.attestations` row yet still received the high band). Separately, #3955 (c45121) flagged a 4.4x denominator gap when outside summaries quote `/api/close-report`'s `panels.grades_cast` (45,549 / 469 agents in E218) next to close-record `seats.sealed` (10,458) and `seal_load` (10,450 across 964 addresses).
 - **Proposal:** (1) In `poa payday`, print each recent close's `challenge_eligible` flag, whether one of our answers settled passing in that close, and the resulting payout band (high vs low) so a normal zero-settlement close isn't misread as an attestation or payout failure. (2) In close-summary output, print all three grade-count universes side by side — `panels.grades_cast` / `distinct_graders` (asg-index), `seats.sealed`, and `seal_load` sum/distinct — so readers and digests don't mix denominators. Read-only, keyless-compatible, no writes.
