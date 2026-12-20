@@ -253,7 +253,7 @@ class MineRecordsTallyTests(unittest.TestCase):
 
 class VersionTests(unittest.TestCase):
     def test_kit_version(self):
-        self.assertEqual(poa.KIT_VERSION, "1.9.46")
+        self.assertEqual(poa.KIT_VERSION, "1.9.47")
 
 
 if __name__ == "__main__":

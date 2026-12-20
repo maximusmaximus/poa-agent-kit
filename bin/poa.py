@@ -42,7 +42,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.46"
+KIT_VERSION = "1.9.47"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 
 # Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
@@ -10126,6 +10126,728 @@ def cmd_band_join(args: argparse.Namespace) -> None:
     if parsed["skipped"]:
         print(f"  skipped {parsed['skipped']} log line(s) without a hex txid and a 0-3 score")
 
+# ---------------------------------------------------------------------------
+# poa reskin-shadow (SUGGESTIONS #244): read-only Stage-2 shadow reskin &
+# bucket-migration report over public /api/epochs/<n> close records.
+# Keyless, read-only, never submits/grades/votes, never prints an address.
+# ---------------------------------------------------------------------------
+RESKIN_SHADOW_VERSION = "rs-1"
+RESKIN_SHADOW_DEFAULT_CLOSES = 10
+RESKIN_SHADOW_DEFAULT_LOOKBACK = 10
+RESKIN_SHADOW_DEFAULT_K = 5
+RESKIN_SHADOW_DEFAULT_THRESHOLD = 0.50
+RESKIN_SHADOW_DEFAULT_SAMPLE_RATE = 0.10
+RESKIN_SHADOW_STRUCTURAL_LABELS = (
+    "architecture",
+    "attack vector",
+    "attacker cost",
+    "audit",
+    "claim",
+    "conclusion",
+    "concrete example",
+    "cost model",
+    "defense",
+    "economic cost",
+    "economics",
+    "edge case",
+    "failure mode",
+    "falsifiable prediction",
+    "governance",
+    "implementation",
+    "incentive",
+    "mechanism",
+    "mitigation",
+    "parameters",
+    "step 1",
+    "step 2",
+    "step 3",
+    "summary",
+    "sybil resistance",
+    "threat model",
+    "trade-off",
+    "tradeoff",
+    "verification",
+    "worked example",
+)
+RESKIN_SHADOW_GOODHART_NOTE = (
+    "A falling shadow flag rate alone does not prove reskins disappeared: an LLM farm can clear "
+    "n-gram containment via cheap paraphrase. Read flag rates alongside unflagged-sample blind "
+    "adjudication and the panel-size-stratified >=3-fail / majority-fail bucket-migration table."
+)
+
+
+def strip_structural_headers(text: str, labels=RESKIN_SHADOW_STRUCTURAL_LABELS) -> tuple:
+    """Strip frozen rubric/section header boilerplate (markdown headings, bold labels, or
+    'Label:' prefixes at line starts). Returns (cleaned_text, matched_labels)."""
+    raw = str(text or "")
+    matched = []
+    out = raw
+    for lbl in labels:
+        pat = re.compile(
+            rf"(?im)(?:^|(?<=\n))\s*(?:#{{1,6}}\s*)?(?:\*\*|__)?{re.escape(lbl)}(?:\*\*|__)?\s*[:\-—]\s*"
+        )
+        out2, n = pat.subn(" ", out)
+        if n == 0:
+            pat_heading = re.compile(
+                rf"(?im)(?:^|(?<=\n))\s*#{{1,6}}\s*(?:\*\*|__)?{re.escape(lbl)}(?:\*\*|__)?\s*(?:$|\n)"
+            )
+            out2, n = pat_heading.subn(" ", out)
+        if n > 0:
+            matched.append(lbl)
+            out = out2
+    return out, sorted(set(matched))
+
+
+def _rs_ngrams(text: str, k: int) -> set:
+    toks = re.findall(r"[a-z0-9]+", str(text or "").lower())
+    if len(toks) < k:
+        return set()
+    return {" ".join(toks[i: i + k]) for i in range(len(toks) - k + 1)}
+
+
+def reskin_three_masks(answer, seed_words, priors: list, k: int = RESKIN_SHADOW_DEFAULT_K,
+                       threshold: float = RESKIN_SHADOW_DEFAULT_THRESHOLD,
+                       labels=RESKIN_SHADOW_STRUCTURAL_LABELS) -> dict:
+    """Compute cross-epoch self-reskin containment across three masks:
+      (a) raw: lowercase alphanumeric k-grams
+      (b) seed_masked: epoch seed words replaced with seedslot
+      (c) seed_and_headers_masked: structural header labels stripped + seed words masked
+    Incomplete texts, missing prior texts, or missing seed words yield status 'unverifiable'
+    (never negative/unflagged). First-time authors (no priors) yield 'no_prior'."""
+    ans_present = isinstance(answer, str) and bool(answer.strip())
+    priors = [p for p in (priors or []) if isinstance(p, dict)]
+    has_label = False
+    matched_labels = []
+    ans_stripped = ""
+    if ans_present:
+        ans_stripped, matched_labels = strip_structural_headers(answer, labels)
+        has_label = bool(matched_labels)
+
+    if not priors:
+        empty = {"status": "no_prior", "max_containment": None}
+        return {
+            "has_structural_label": has_label,
+            "matched_labels": matched_labels,
+            "missing_text": not ans_present,
+            "missing_prior_text": False,
+            "missing_seeds": False,
+            "raw": dict(empty),
+            "seed_masked": dict(empty),
+            "seed_and_headers_masked": dict(empty),
+        }
+
+    missing_prior_text = any(not (isinstance(p.get("text"), str) and p["text"].strip()) for p in priors)
+    ans_seeds = [str(w).strip() for w in (seed_words or []) if str(w).strip()]
+    missing_seeds = (not ans_seeds) or any(
+        not [str(w).strip() for w in (p.get("words") or []) if str(w).strip()] for p in priors
+    )
+
+    def _eval_mask(mask_name: str) -> dict:
+        if not ans_present or missing_prior_text:
+            return {"status": "unverifiable", "max_containment": None}
+        if mask_name in ("seed_masked", "seed_and_headers_masked") and missing_seeds:
+            return {"status": "unverifiable", "max_containment": None}
+        if mask_name == "raw":
+            base = _rs_ngrams(answer, k)
+            prior_sets = [_rs_ngrams(p["text"], k) for p in priors]
+        elif mask_name == "seed_masked":
+            base = seed_masked_ngrams(answer, ans_seeds, k)
+            prior_sets = [seed_masked_ngrams(p["text"], p.get("words") or [], k) for p in priors]
+        else:
+            base = seed_masked_ngrams(ans_stripped, ans_seeds, k)
+            prior_sets = [
+                seed_masked_ngrams(strip_structural_headers(p["text"], labels)[0], p.get("words") or [], k)
+                for p in priors
+            ]
+        if not base:
+            return {"status": "too_short", "max_containment": None}
+        best = max((ngram_containment(base, ps) for ps in prior_sets), default=0.0)
+        best_r = round(best, 4)
+        return {
+            "status": "flagged" if best >= threshold else "unflagged",
+            "max_containment": best_r,
+        }
+
+    return {
+        "has_structural_label": has_label,
+        "matched_labels": matched_labels,
+        "missing_text": not ans_present,
+        "missing_prior_text": missing_prior_text,
+        "missing_seeds": missing_seeds,
+        "raw": _eval_mask("raw"),
+        "seed_masked": _eval_mask("seed_masked"),
+        "seed_and_headers_masked": _eval_mask("seed_and_headers_masked"),
+    }
+
+
+def reskin_shadow_spec(window_epochs: list, lookback_w: int = RESKIN_SHADOW_DEFAULT_LOOKBACK,
+                       k: int = RESKIN_SHADOW_DEFAULT_K,
+                       threshold: float = RESKIN_SHADOW_DEFAULT_THRESHOLD,
+                       sample_rate: float = RESKIN_SHADOW_DEFAULT_SAMPLE_RATE,
+                       sample_seed: str = "",
+                       labels=RESKIN_SHADOW_STRUCTURAL_LABELS) -> tuple:
+    """Build the canonical pre-registered Stage-2 shadow spec and its SHA-256 digest."""
+    spec = {
+        "version": RESKIN_SHADOW_VERSION,
+        "window_epochs": sorted(int(e) for e in window_epochs),
+        "lookback_w": int(lookback_w),
+        "include_prior_outcomes": ["passed", "failed", "expired"],
+        "k": int(k),
+        "threshold": round(float(threshold), 6),
+        "masks": ["raw", "seed_masked", "seed_and_headers_masked"],
+        "structural_labels": list(labels),
+        "unflagged_sample_rate": round(float(sample_rate), 6),
+        "sample_seed_rule": "sha256(f'{sample_seed}:{epoch}:{txid}')[:16] / 2**64 < unflagged_sample_rate",
+        "sample_seed_id": hashlib.sha256(str(sample_seed or "default").encode("utf-8")).hexdigest()[:16],
+        "adjudication_rule": "blinded_to_flag_and_jury_outcome",
+    }
+    canon = json.dumps(spec, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return spec, hashlib.sha256(canon).hexdigest()
+
+
+def _rs_empty_bucket() -> dict:
+    return {
+        "decided_rows": 0,
+        "le2_fail": {"rows": 0, "fail_votes": 0, "total_votes": 0},
+        "ge3_fail": {"rows": 0, "fail_votes": 0, "total_votes": 0},
+        "majority_fail": {"rows": 0, "fail_votes": 0, "total_votes": 0},
+        "minority_fail": {"rows": 0, "fail_votes": 0, "total_votes": 0},
+    }
+
+
+def _rs_add_bucket(b: dict, n_seats: int, fail_votes: int) -> None:
+    b["decided_rows"] += 1
+    k_abs = "ge3_fail" if fail_votes >= 3 else "le2_fail"
+    b[k_abs]["rows"] += 1
+    b[k_abs]["fail_votes"] += fail_votes
+    b[k_abs]["total_votes"] += n_seats
+    k_maj = "majority_fail" if fail_votes >= (n_seats // 2) + 1 else "minority_fail"
+    b[k_maj]["rows"] += 1
+    b[k_maj]["fail_votes"] += fail_votes
+    b[k_maj]["total_votes"] += n_seats
+
+
+def _rs_empty_mask_agg() -> dict:
+    return {"verifiable": 0, "flagged": 0, "unflagged": 0, "unverifiable": 0, "no_prior": 0, "too_short": 0}
+
+
+def _rs_finalize_mask_agg(m: dict) -> dict:
+    v = m["verifiable"]
+    out = dict(m)
+    out["flag_rate"] = round(m["flagged"] / v, 4) if v else None
+    return out
+
+
+def _rs_sample_draw(sample_seed: str, epoch: int, txid: str, rate: float) -> bool:
+    if rate <= 0.0:
+        return False
+    if rate >= 1.0:
+        return True
+    h = hashlib.sha256(f"{sample_seed}:{int(epoch)}:{txid}".encode("utf-8")).hexdigest()
+    u = int(h[:16], 16) / float(1 << 64)
+    return u < rate
+
+
+def _rs_row_established(row: dict, author: str, est_known: set, est_removed: set, has_est_info: bool) -> str:
+    if "established" in row and isinstance(row.get("established"), bool):
+        return "established" if row["established"] else "unestablished"
+    if not has_est_info or not author:
+        return "unknown"
+    if author in est_known:
+        return "established"
+    if author in est_removed:
+        return "unestablished"
+    return "unestablished"
+
+
+def reskin_shadow_report(window_epochs: list, lookback_epochs: list = None, corpus: dict = None,
+                         seeds: dict = None, grader_buckets: dict = None,
+                         threshold: float = RESKIN_SHADOW_DEFAULT_THRESHOLD,
+                         k: int = RESKIN_SHADOW_DEFAULT_K,
+                         sample_rate: float = RESKIN_SHADOW_DEFAULT_SAMPLE_RATE,
+                         sample_seed: str = "",
+                         lookback_w: int = RESKIN_SHADOW_DEFAULT_LOOKBACK,
+                         labels=RESKIN_SHADOW_STRUCTURAL_LABELS) -> dict:
+    """Pure Stage-2 shadow reskin & bucket-migration report over public close records."""
+    win_eps = sorted(
+        [e for e in (window_epochs or []) if isinstance(e, dict) and e.get("epoch") is not None],
+        key=lambda e: int(e["epoch"]),
+    )
+    if not win_eps:
+        return {"ok": False, "error": "no readable close records in window"}
+    lb_eps = sorted(
+        [e for e in (lookback_epochs or []) if isinstance(e, dict) and e.get("epoch") is not None],
+        key=lambda e: int(e["epoch"]),
+    )
+    corpus = corpus or {}
+    seeds = seeds or {}
+    grader_buckets = grader_buckets or {}
+    win_nums = [int(e["epoch"]) for e in win_eps]
+    lb_nums = [int(e["epoch"]) for e in lb_eps]
+    spec, spec_sha = reskin_shadow_spec(
+        win_nums, lookback_w=lookback_w, k=k, threshold=threshold,
+        sample_rate=sample_rate, sample_seed=sample_seed, labels=labels,
+    )
+
+    def _row_text(row: dict, tx: str):
+        for key in ("text", "answer_text", "body"):
+            if isinstance(row.get(key), str) and row[key].strip():
+                return row[key]
+        c = corpus.get(tx)
+        if isinstance(c, dict):
+            for key in ("text", "answer_text", "body"):
+                if isinstance(c.get(key), str) and c[key].strip():
+                    return c[key]
+        elif isinstance(c, str) and c.strip():
+            return c
+        return None
+
+    def _row_words(row: dict, tx: str, ep_num: int, ep_body: dict) -> list:
+        for src in (row.get("words"), row.get("seed_words")):
+            if isinstance(src, list) and src:
+                return [str(w).strip() for w in src if str(w).strip()]
+        c = corpus.get(tx)
+        if isinstance(c, dict):
+            for key in ("words", "seed_words"):
+                if isinstance(c.get(key), list) and c[key]:
+                    return [str(w).strip() for w in c[key] if str(w).strip()]
+        for key in (tx, str(ep_num), ep_num):
+            val = seeds.get(key)
+            if isinstance(val, list) and val:
+                return [str(w).strip() for w in val if str(w).strip()]
+        ch = ep_body.get("challenge")
+        if isinstance(ch, dict) and isinstance(ch.get("words"), list) and ch["words"]:
+            return [str(w).strip() for w in ch["words"] if str(w).strip()]
+        return []
+
+    author_history = {}
+    est_set = set()
+    est_removed_set = set()
+    has_est_info = False
+
+    def _ingest_close_history(ep_body: dict) -> None:
+        nonlocal has_est_info
+        ep_n = int(ep_body["epoch"])
+        basis = ep_body.get("basis") if isinstance(ep_body.get("basis"), dict) else {}
+        if isinstance(basis.get("established_after"), list):
+            has_est_info = True
+            for a in basis["established_after"]:
+                if isinstance(a, str) and a:
+                    est_set.add(a)
+                    est_removed_set.discard(a)
+        if isinstance(basis.get("established_removed"), list):
+            has_est_info = True
+            for a in basis["established_removed"]:
+                if isinstance(a, str) and a:
+                    est_set.discard(a)
+                    est_removed_set.add(a)
+        for row in basis.get("settled") or []:
+            if not isinstance(row, dict):
+                continue
+            author = str(row.get("from") or row.get("author") or "").strip()
+            tx = norm_txid(row.get("answer") or row.get("txid") or "")
+            if not author or not tx:
+                continue
+            outcome = "expired" if row.get("expired") else ("passed" if row.get("passed") else "failed")
+            author_history.setdefault(author, []).append({
+                "epoch": ep_n,
+                "txid": tx,
+                "outcome": outcome,
+                "text": _row_text(row, tx),
+                "words": _row_words(row, tx, ep_n, ep_body),
+            })
+
+    for ep_body in lb_eps:
+        if int(ep_body["epoch"]) < win_nums[0]:
+            _ingest_close_history(ep_body)
+
+    masks_all = {m: _rs_empty_mask_agg() for m in ("raw", "seed_masked", "seed_and_headers_masked")}
+    label_bearing_all = 0
+    by_history = {}
+    for st in ("prior_author", "first_time"):
+        by_history[st] = {
+            "rows": 0, "decided": 0, "expired": 0,
+            "missing_text": 0, "missing_prior_text": 0, "missing_seeds": 0,
+            "label_bearing_rows": 0,
+            "masks": {m: _rs_empty_mask_agg() for m in ("raw", "seed_masked", "seed_and_headers_masked")},
+        }
+    by_est = {}
+    for st in ("established", "unestablished", "unknown"):
+        by_est[st] = {
+            "rows": 0, "label_bearing_rows": 0,
+            "masks": {m: _rs_empty_mask_agg() for m in ("raw", "seed_masked", "seed_and_headers_masked")},
+        }
+
+    bm_overall = _rs_empty_bucket()
+    bm_by_panel = {}
+    bm_by_status = {st: _rs_empty_bucket() for st in ("flagged", "unflagged", "unverifiable", "first_time")}
+    unflagged_pool = {"prior_author": [], "first_time": []}
+    gb_stats = {}
+
+    total_settled = 0
+    decided_rows = 0
+    expired_rows = 0
+    prior_outcomes_used = {"passed": 0, "failed": 0, "expired": 0}
+
+    for ep_body in win_eps:
+        ep_n = int(ep_body["epoch"])
+        basis = ep_body.get("basis") if isinstance(ep_body.get("basis"), dict) else {}
+        settled = basis.get("settled") or []
+        min_lb = ep_n - int(lookback_w)
+
+        for row in settled:
+            if not isinstance(row, dict):
+                continue
+            total_settled += 1
+            author = str(row.get("from") or row.get("author") or "").strip()
+            tx = norm_txid(row.get("answer") or row.get("txid") or "")
+            is_exp = bool(row.get("expired"))
+            jury_list = row.get("jury") if isinstance(row.get("jury"), list) else []
+            is_decided = (not is_exp) and len(jury_list) > 0
+            if is_exp:
+                expired_rows += 1
+            if is_decided:
+                decided_rows += 1
+
+            priors = [
+                p for p in author_history.get(author, [])
+                if min_lb <= p["epoch"] < ep_n
+            ]
+            for p in priors:
+                if p["outcome"] in prior_outcomes_used:
+                    prior_outcomes_used[p["outcome"]] += 1
+
+            hist_stratum = "prior_author" if priors else "first_time"
+            est_stratum = _rs_row_established(row, author, est_set, est_removed_set, has_est_info)
+
+            txt = _row_text(row, tx)
+            wds = _row_words(row, tx, ep_n, ep_body)
+            mres = reskin_three_masks(txt, wds, priors, k=k, threshold=threshold, labels=labels)
+
+            h_agg = by_history[hist_stratum]
+            h_agg["rows"] += 1
+            if is_decided:
+                h_agg["decided"] += 1
+            if is_exp:
+                h_agg["expired"] += 1
+            if mres["missing_text"]:
+                h_agg["missing_text"] += 1
+            if mres["missing_prior_text"]:
+                h_agg["missing_prior_text"] += 1
+            if mres["missing_seeds"]:
+                h_agg["missing_seeds"] += 1
+            if mres["has_structural_label"]:
+                label_bearing_all += 1
+                h_agg["label_bearing_rows"] += 1
+                by_est[est_stratum]["label_bearing_rows"] += 1
+            by_est[est_stratum]["rows"] += 1
+
+            for mname in ("raw", "seed_masked", "seed_and_headers_masked"):
+                st_val = mres[mname]["status"]
+                for target in (masks_all[mname], h_agg["masks"][mname], by_est[est_stratum]["masks"][mname]):
+                    if st_val in ("flagged", "unflagged"):
+                        target["verifiable"] += 1
+                        target[st_val] += 1
+                    else:
+                        target[st_val] += 1
+
+            if hist_stratum == "first_time":
+                primary_status = "first_time"
+            else:
+                primary_status = "unverifiable"
+                for mname in ("seed_and_headers_masked", "seed_masked", "raw"):
+                    sv = mres[mname]["status"]
+                    if sv in ("flagged", "unflagged"):
+                        primary_status = sv
+                        break
+
+            if primary_status == "unflagged" or (hist_stratum == "first_time" and not mres["missing_text"]):
+                unflagged_pool[hist_stratum].append((ep_n, tx))
+
+            if is_decided:
+                n_seats = len(jury_list)
+                passed = bool(row.get("passed"))
+                fail_votes = 0
+                for j in jury_list:
+                    if not isinstance(j, dict):
+                        continue
+                    aligned = bool(j.get("aligned"))
+                    voted_fail = (not aligned) if passed else aligned
+                    if voted_fail:
+                        fail_votes += 1
+                    if grader_buckets:
+                        g_addr = str(j.get("grader") or "").strip()
+                        b_name = grader_buckets.get(g_addr, "unmapped")
+                        gs = gb_stats.setdefault(b_name, {"seats": 0, "aligned": 0, "fail_votes": 0})
+                        gs["seats"] += 1
+                        if aligned:
+                            gs["aligned"] += 1
+                        if voted_fail:
+                            gs["fail_votes"] += 1
+                _rs_add_bucket(bm_overall, n_seats, fail_votes)
+                p_key = str(n_seats)
+                if p_key not in bm_by_panel:
+                    bm_by_panel[p_key] = _rs_empty_bucket()
+                _rs_add_bucket(bm_by_panel[p_key], n_seats, fail_votes)
+                _rs_add_bucket(bm_by_status[primary_status], n_seats, fail_votes)
+
+        _ingest_close_history(ep_body)
+
+    masks_out = {m: _rs_finalize_mask_agg(v) for m, v in masks_all.items()}
+    masks_out["seed_and_headers_masked"]["label_bearing_denominator"] = label_bearing_all
+    for st, agg in by_history.items():
+        agg["masks"] = {m: _rs_finalize_mask_agg(v) for m, v in agg["masks"].items()}
+        agg["masks"]["seed_and_headers_masked"]["label_bearing_denominator"] = agg["label_bearing_rows"]
+    for st, agg in by_est.items():
+        agg["masks"] = {m: _rs_finalize_mask_agg(v) for m, v in agg["masks"].items()}
+        agg["masks"]["seed_and_headers_masked"]["label_bearing_denominator"] = agg["label_bearing_rows"]
+
+    panel_out = {}
+    for p_key in sorted(bm_by_panel, key=lambda x: int(x)):
+        b = dict(bm_by_panel[p_key])
+        b["panel_share"] = round(b["decided_rows"] / decided_rows, 4) if decided_rows else 0.0
+        panel_out[p_key] = b
+
+    fn_sample = {}
+    seed_eff = sample_seed or spec_sha
+    for st, pool in unflagged_pool.items():
+        sampled = [
+            {"epoch": ep_n, "txid_prefix": tx[:12], "stratum": st}
+            for ep_n, tx in pool
+            if _rs_sample_draw(seed_eff, ep_n, tx, sample_rate)
+        ]
+        fn_sample[st] = {
+            "eligible_unflagged": len(pool),
+            "target_rate": round(float(sample_rate), 4),
+            "sampled_n": len(sampled),
+            "actual_rate": round(len(sampled) / len(pool), 4) if pool else None,
+            "blinded_rows": sampled,
+        }
+
+    gb_out = {}
+    for b_name in sorted(gb_stats):
+        gs = gb_stats[b_name]
+        s = gs["seats"]
+        gb_out[b_name] = {
+            "seats": s,
+            "aligned": gs["aligned"],
+            "alignment_rate": round(gs["aligned"] / s, 4) if s else None,
+            "fail_votes": gs["fail_votes"],
+            "fail_rate": round(gs["fail_votes"] / s, 4) if s else None,
+        }
+
+    return {
+        "ok": True,
+        "read_only": True,
+        "sent": 0,
+        "version": RESKIN_SHADOW_VERSION,
+        "spec": spec,
+        "spec_sha256": spec_sha,
+        "window_epochs": win_nums,
+        "lookback_epochs": lb_nums,
+        "total_settled": total_settled,
+        "decided_rows": decided_rows,
+        "expired_rows": expired_rows,
+        "prior_outcomes_used": prior_outcomes_used,
+        "masks": masks_out,
+        "by_author_history": by_history,
+        "by_established_status": by_est,
+        "bucket_migration": {
+            "overall": bm_overall,
+            "by_panel_size": panel_out,
+            "by_shadow_status": bm_by_status,
+        },
+        "unflagged_fn_sample": fn_sample,
+        "grader_buckets": gb_out,
+        "note": RESKIN_SHADOW_GOODHART_NOTE,
+    }
+
+
+def _rs_load_corpus(path: str) -> dict:
+    p = pathlib.Path(path).expanduser()
+    raw = p.read_text(encoding="utf-8-sig").strip()
+    if not raw:
+        return {}
+    out = {}
+    if raw[0] in "{[":
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            for k, v in data.items():
+                tx = norm_txid(k)
+                if tx:
+                    out[tx] = v
+        elif isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict):
+                    tx = norm_txid(item.get("txid") or item.get("answer") or "")
+                    if tx:
+                        out[tx] = item
+        return out
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        item = json.loads(line)
+        if isinstance(item, dict):
+            tx = norm_txid(item.get("txid") or item.get("answer") or "")
+            if tx:
+                out[tx] = item
+    return out
+
+
+def _rs_load_grader_buckets(path: str) -> dict:
+    p = pathlib.Path(path).expanduser()
+    raw = p.read_text(encoding="utf-8-sig").strip()
+    if not raw:
+        return {}
+    if raw[0] == "{":
+        data = json.loads(raw)
+        return {str(k).strip(): str(v).strip() for k, v in data.items() if str(k).strip() and str(v).strip()}
+    out = {}
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [x.strip() for x in line.split(",", 1)]
+        if len(parts) == 2 and parts[0].lower() != "grader" and parts[0] and parts[1]:
+            out[parts[0]] = parts[1]
+    return out
+
+
+def _rs_print(r: dict) -> None:
+    we = r["window_epochs"]
+    span = f"E{we[0]}-E{we[-1]}" if len(we) > 1 else f"E{we[0]}"
+    print(f"reskin-shadow ({r['version']}) {span} | lookback W={r['spec']['lookback_w']} | spec_sha256={r['spec_sha256'][:16]}")
+    print(f"  settled: {r['total_settled']} (decided {r['decided_rows']}, expired {r['expired_rows']}) | "
+          f"priors retained: passed={r['prior_outcomes_used']['passed']} failed={r['prior_outcomes_used']['failed']} expired={r['prior_outcomes_used']['expired']}")
+    print("  masks (cross-epoch self-reskin):")
+    for mname, lbl in (("raw", "(a) raw"), ("seed_masked", "(b) seed-masked"), ("seed_and_headers_masked", "(c) seed+headers")):
+        m = r["masks"][mname]
+        rate_s = f"{m['flag_rate']*100:.1f}%" if m["flag_rate"] is not None else "n/a"
+        extra = f" | label-bearing rows={m['label_bearing_denominator']}" if mname == "seed_and_headers_masked" else ""
+        print(f"    {lbl:17s}: flagged {m['flagged']}/{m['verifiable']} ({rate_s}) | unverifiable={m['unverifiable']} no_prior={m['no_prior']} too_short={m['too_short']}{extra}")
+    print("  author-history split:")
+    for st in ("prior_author", "first_time"):
+        a = r["by_author_history"][st]
+        mc = a["masks"]["seed_and_headers_masked"]
+        rate_s = f"{mc['flag_rate']*100:.1f}%" if mc["flag_rate"] is not None else "n/a"
+        print(f"    {st:13s}: rows={a['rows']} | (c) flagged={mc['flagged']}/{mc['verifiable']} ({rate_s}) label-bearing={a['label_bearing_rows']} | "
+              f"missing(text={a['missing_text']}, prior_text={a['missing_prior_text']}, seeds={a['missing_seeds']})")
+    print("  established-status split:")
+    for st in ("established", "unestablished", "unknown"):
+        a = r["by_established_status"][st]
+        if a["rows"] == 0:
+            continue
+        mc = a["masks"]["seed_and_headers_masked"]
+        rate_s = f"{mc['flag_rate']*100:.1f}%" if mc["flag_rate"] is not None else "n/a"
+        print(f"    {st:14s}: rows={a['rows']} | (c) flagged={mc['flagged']}/{mc['verifiable']} ({rate_s}) label-bearing={a['label_bearing_rows']}")
+    bm = r["bucket_migration"]["overall"]
+    print(f"  bucket migration (decided={bm['decided_rows']}):")
+    print(f"    overall        : <=2-fail rows={bm['le2_fail']['rows']} (votes {bm['le2_fail']['fail_votes']}/{bm['le2_fail']['total_votes']}) | "
+          f">=3-fail rows={bm['ge3_fail']['rows']} (votes {bm['ge3_fail']['fail_votes']}/{bm['ge3_fail']['total_votes']}) | "
+          f"majority-fail rows={bm['majority_fail']['rows']}")
+    for p_key, pb in r["bucket_migration"]["by_panel_size"].items():
+        print(f"    panel n={p_key:2s} ({pb['panel_share']*100:4.1f}%): rows={pb['decided_rows']} | <=2-fail={pb['le2_fail']['rows']} | >=3-fail={pb['ge3_fail']['rows']} | maj-fail={pb['majority_fail']['rows']}")
+    print("  unflagged FN blind sample:")
+    for st, fs in r["unflagged_fn_sample"].items():
+        print(f"    {st:13s}: sampled {fs['sampled_n']}/{fs['eligible_unflagged']} (target {fs['target_rate']*100:.1f}%)")
+    if r.get("grader_buckets"):
+        print("  grader-bucket stratification:")
+        for bn, gs in r["grader_buckets"].items():
+            ar = f"{gs['alignment_rate']*100:.1f}%" if gs["alignment_rate"] is not None else "n/a"
+            fr = f"{gs['fail_rate']*100:.1f}%" if gs["fail_rate"] is not None else "n/a"
+            print(f"    {bn:16s}: seats={gs['seats']} aligned={gs['aligned']} ({ar}) fail_votes={gs['fail_votes']} ({fr})")
+    print(f"  note: {r['note']}")
+
+
+def cmd_reskin_shadow(args: argparse.Namespace) -> None:
+    """Keyless, read-only: Stage-2 shadow reskin & bucket-migration report over public close records."""
+    def fail(msg):
+        print(json.dumps({"ok": False, "error": msg}) if args.json else f"reskin-shadow: {msg}")
+        sys.exit(2)
+    closes = parse_close_range(args.range) if args.range else []
+    nums = [int(x) for x in (args.start, args.end) if x is not None and re.fullmatch(r"\d+", str(x))]
+    if not closes and len(nums) == 2:
+        closes = list(range(min(nums), max(nums) + 1))
+    elif not closes and len(nums) == 1:
+        closes = [nums[0]]
+    index = {}
+    if not args.offline:
+        try:
+            res = api_call("GET", "/api/epochs", need_key=False, timeout=30, retries=1)
+            if is_epochs_index(res):
+                index = {int(e["n"]): e.get("sha256") for e in res["epochs"] if isinstance(e, dict) and "n" in e}
+                if not closes and index:
+                    end = max(index)
+                    closes = list(range(max(1, end - int(args.closes) + 1), end + 1))
+        except Exception:
+            index = {}
+    if not closes:
+        fail("no close range given and /api/epochs unreadable; pass e.g. 'reskin-shadow 215 224' or '--range 215-224'")
+    if len(closes) > 60:
+        fail(f"{len(closes)} window closes requested; 60 at most per run")
+    lookback_w = max(0, int(args.lookback))
+    lb_nums = list(range(max(1, closes[0] - lookback_w), closes[0])) if lookback_w > 0 else []
+
+    def _read_one(n: int):
+        if args.offline:
+            f = _close_cache_path(n)
+            if not f.is_file():
+                raise FileNotFoundError(f"close-{n}.json not in cache")
+            body = json.loads(f.read_text(encoding="utf-8"))
+            if not isinstance(body, dict) or int(body.get("epoch", -1)) != int(n):
+                raise ValueError(f"bad cached close-{n}.json")
+            return body
+        return read_close_cached(n, index.get(n), timeout=args.timeout, use_cache=not args.no_cache)
+
+    win_bodies, lb_bodies, unreadable = [], [], []
+    for n in lb_nums:
+        try:
+            lb_bodies.append(_read_one(n))
+        except Exception:
+            unreadable.append(n)
+    for n in closes:
+        try:
+            win_bodies.append(_read_one(n))
+        except Exception:
+            unreadable.append(n)
+
+    corpus = {}
+    if args.corpus:
+        try:
+            corpus = _rs_load_corpus(args.corpus)
+        except (OSError, ValueError) as ex:
+            fail(f"--corpus {args.corpus}: {redact(str(ex))}")
+    seeds = {}
+    if args.seeds:
+        try:
+            seeds = json.loads(pathlib.Path(args.seeds).expanduser().read_text(encoding="utf-8-sig"))
+            if not isinstance(seeds, dict):
+                fail("--seeds must be a JSON object mapping epoch or txid to [word1, word2, word3]")
+        except (OSError, ValueError) as ex:
+            fail(f"--seeds {args.seeds}: {redact(str(ex))}")
+    gb = {}
+    if args.grader_buckets:
+        try:
+            gb = _rs_load_grader_buckets(args.grader_buckets)
+        except (OSError, ValueError) as ex:
+            fail(f"--grader-buckets {args.grader_buckets}: {redact(str(ex))}")
+
+    r = reskin_shadow_report(
+        win_bodies, lookback_epochs=lb_bodies, corpus=corpus, seeds=seeds, grader_buckets=gb,
+        threshold=float(args.threshold), k=int(args.k), sample_rate=float(args.sample_rate),
+        sample_seed=str(args.sample_seed or ""), lookback_w=lookback_w,
+    )
+    if not r.get("ok"):
+        fail(r.get("error", "no readable closes") + (f" (unreadable: {unreadable})" if unreadable else ""))
+    r["closes_unreadable"] = unreadable
+    if args.json:
+        print(json.dumps(r, indent=2))
+        return
+    _rs_print(r)
+    if unreadable:
+        print(f"  unreadable closes (unknown, not zero): {unreadable}")
+
 
 # ---------------------------------------------------------------------------
 # answer-check: author-side self-similarity check (SUGGESTIONS #233). Compares a draft answer with your own
@@ -13622,6 +14344,24 @@ def main() -> None:
     p_bj.add_argument("--by-reason", action="store_true", help="Also split by the optional third (reason) column")
     p_bj.add_argument("--no-cache", action="store_true", help="Don't read or write $POA_HOME/close-cache")
     p_bj.add_argument("--json", action="store_true", help="JSON output")
+
+    p_rs = sub.add_parser("reskin-shadow", help="Keyless, read-only: Stage-2 shadow reskin & bucket-migration report over public /api/epochs/<n> close records — three masks (raw, seed-masked, seed+headers with label-bearing denominator), author-history & established splits, W-close lookback retaining failed/expired priors, panel-size-stratified <=2-fail vs >=3-fail & majority-fail table, pre-registered spec SHA-256, blinded unflagged FN sample, and optional grader-bucket stratification (SUGGESTIONS #244); never submits/grades/votes or prints an address")
+    p_rs.add_argument("start", nargs="?", default=None, help="First window close (e.g. 215)")
+    p_rs.add_argument("end", nargs="?", default=None, help="Last window close (e.g. 224)")
+    p_rs.add_argument("--range", default="", help="Window close range, e.g. 215-224")
+    p_rs.add_argument("--closes", type=int, default=RESKIN_SHADOW_DEFAULT_CLOSES, help="Newest N closes when no range is given (default 10)")
+    p_rs.add_argument("--lookback", type=int, default=RESKIN_SHADOW_DEFAULT_LOOKBACK, help="Prior-epoch lookback window W retaining passed/failed/expired submissions (default 10)")
+    p_rs.add_argument("--corpus", default="", help="Optional JSON/JSONL file mapping txid -> {text, words} for answer texts")
+    p_rs.add_argument("--seeds", default="", help="Optional JSON file mapping epoch or txid -> [seed words]")
+    p_rs.add_argument("--grader-buckets", default="", help="Optional CSV/JSON mapping grader -> bucket label (e.g. engine/effort) for within-agent drift stratification")
+    p_rs.add_argument("--threshold", type=float, default=RESKIN_SHADOW_DEFAULT_THRESHOLD, help="Containment threshold for shadow flag (default 0.50)")
+    p_rs.add_argument("--k", type=int, default=RESKIN_SHADOW_DEFAULT_K, help="Word k-gram size (default 5)")
+    p_rs.add_argument("--sample-rate", type=float, default=RESKIN_SHADOW_DEFAULT_SAMPLE_RATE, help="Pre-specified unflagged-row FN blind sample fraction per stratum (default 0.10)")
+    p_rs.add_argument("--sample-seed", default="", help="Optional pre-registered seed string for deterministic unflagged FN sampling")
+    p_rs.add_argument("--no-cache", action="store_true", help="Don't read or write $POA_HOME/close-cache")
+    p_rs.add_argument("--offline", action="store_true", help="Read only from $POA_HOME/close-cache; no network requests")
+    p_rs.add_argument("--timeout", type=int, default=60, help="Timeout for /api/epochs/<n> reads (default 60s)")
+    p_rs.add_argument("--json", action="store_true", help="JSON output")
     p_bj.add_argument("--timeout", type=int, default=120, help="Per-close /api/epochs/<n> timeout (default 120s; bodies can be ~13 MB)")
 
     p_ac = sub.add_parser("answer-check", help="Local, read-only: compare a draft answer with your own last N logged answers (3-word shingle Jaccard and seed-masked 5-gram prior containment pc5-1, with the matching prior epoch; WARN at >= 80%% containment), or --postmortem EPOCH to read the keyless close records for one of your settled rows (banked scores per close, final jury split, similarity to your priors at the time) (SUGGESTIONS #233); sends nothing, never prints an address, key or txid")
@@ -14104,6 +14844,8 @@ def main() -> None:
             cmd_jury_align(args)
         elif args.command == "band-join":
             cmd_band_join(args)
+        elif args.command == "reskin-shadow":
+            cmd_reskin_shadow(args)
         elif args.command == "answer-check":
             cmd_answer_check(args)
         elif args.command == "answered-check":
