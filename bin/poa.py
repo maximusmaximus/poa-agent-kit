@@ -42,7 +42,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.47"
+KIT_VERSION = "1.9.48"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 
 # Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
@@ -4900,12 +4900,261 @@ def cmd_payday(args: argparse.Namespace) -> None:
     if not res.get("ok"):
         print(json.dumps(res, indent=2))
         sys.exit(2)
+    radar = None
+    if getattr(args, "radar", False):
+        radar = expiry_radar_report(epochs_res, close=res["close"], horizon=4, quorum=quorum, ttl=ttl,
+                                    own_txids=list(cands), own_known=bool(cands))
     if args.json:
+        if radar is not None:
+            res["expiry_radar"] = radar
         print(json.dumps(res, indent=2))
     elif args.line:
         print(payday_line(res))
+        if radar is not None:
+            print(expiry_radar_line(radar))
     else:
         print_payday(res)
+        if radar is not None and radar.get("ok"):
+            print()
+            print_expiry_radar(radar)
+
+# ---------------------------------------------------------------------------
+# expiry-radar: forward deadline-cohort radar over basis.pending (next 4 closes)
+# (SUGGESTIONS #245; keyless, read-only; never writes and never prints an address)
+# ---------------------------------------------------------------------------
+EXPIRY_RADAR_VERSION = "er-1"
+
+
+def _panel_len(row: dict) -> int:
+    p = row.get("panel")
+    if isinstance(p, list):
+        return len(p)
+    if isinstance(p, int) and not isinstance(p, bool) and p >= 0:
+        return p
+    return 0
+
+
+def _empty_grade_buckets(quorum: int) -> dict:
+    return {str(i): 0 for i in range(max(1, quorum))}
+
+
+def _bump_grade_bucket(buckets: dict, g: int, quorum: int) -> None:
+    if g < quorum:
+        k = str(max(0, g))
+        buckets[k] = buckets.get(k, 0) + 1
+    else:
+        k = f"{quorum}+"
+        buckets[k] = buckets.get(k, 0) + 1
+
+
+def expiry_radar_report(epochs_res, *, close: int | None = None, horizon: int = 4, quorum: int = 4,
+                        ttl: int = 16, own_txids=(), own_known: bool = True) -> dict:
+    """Pure function over a GET /api/epochs response or a single close record dict (no network, no key).
+    Reads basis.pending at the requested close (default: newest with basis.pending) and buckets rows into
+    the next `horizon` (default 4) TTL deadline cohorts (`since = target_close - ttl`), printing counts by
+    grades_banked (0..quorum-1) and panel>0 vs panel=0, minimum completing seats needed to reach quorum
+    (`1*b3 + 2*b2 + 3*b1 + 4*b0` for quorum=4), and flagging any of the caller's own pending rows inside
+    those cohorts (plus overdue rows with since + ttl <= close). Output never contains an address or key."""
+    if isinstance(epochs_res, dict) and "epoch" in epochs_res and "epochs" not in epochs_res:
+        eps = [epochs_res]
+    else:
+        eps = _epoch_list(epochs_res)
+    with_pending = [i for i, e in enumerate(eps)
+                    if isinstance(e.get("basis"), dict) and isinstance(e["basis"].get("pending"), dict)]
+    if not with_pending:
+        return {"ok": False, "error": "no close record with basis.pending in the /api/epochs response"}
+    if close is not None:
+        matches = [i for i in with_pending if int(eps[i]["epoch"]) == int(close)]
+        if not matches:
+            have = [int(eps[i]["epoch"]) for i in with_pending]
+            return {"ok": False, "error": f"close E{close} with basis.pending is not in the fetched window (have {have})"}
+        idx = matches[-1]
+    else:
+        idx = with_pending[-1]
+
+    close_n = int(eps[idx]["epoch"])
+    quorum = max(1, int(quorum))
+    ttl = max(1, int(ttl))
+    horizon = max(1, min(32, int(horizon)))
+    b = eps[idx]["basis"]
+    pending = {norm_txid(k): v for k, v in b["pending"].items() if norm_txid(k) and isinstance(v, dict)}
+
+    own_keys = set()
+    for cand in own_txids or ():
+        k = _own_key(pending, cand)
+        if k:
+            own_keys.add(k)
+
+    def _new_bucket():
+        return {
+            "total": 0, "panel_gt_0": 0, "panel_eq_0": 0,
+            "by_grades": _empty_grade_buckets(quorum),
+            "panel_gt_0_by_grades": _empty_grade_buckets(quorum),
+            "panel_eq_0_by_grades": _empty_grade_buckets(quorum),
+            "min_seats_to_quorum": 0, "min_seats_panel_eq_0": 0,
+            "own_rows": [],
+        }
+
+    cohorts_map = {close_n + d: _new_bucket() for d in range(1, horizon + 1)}
+    overdue = _new_bucket()
+    beyond_horizon = 0
+    missing_since = 0
+
+    for key, r in pending.items():
+        since = r.get("since")
+        if isinstance(since, bool) or not isinstance(since, int):
+            missing_since += 1
+            continue
+        due = since + ttl
+        if due > close_n + horizon:
+            beyond_horizon += 1
+            continue
+        g = _pending_grade_count(r)
+        need = max(0, quorum - g)
+        plen = _panel_len(r)
+        has_panel = plen > 0
+        bucket = overdue if due <= close_n else cohorts_map[due]
+        bucket["total"] += 1
+        _bump_grade_bucket(bucket["by_grades"], g, quorum)
+        bucket["min_seats_to_quorum"] += need
+        if has_panel:
+            bucket["panel_gt_0"] += 1
+            _bump_grade_bucket(bucket["panel_gt_0_by_grades"], g, quorum)
+        else:
+            bucket["panel_eq_0"] += 1
+            _bump_grade_bucket(bucket["panel_eq_0_by_grades"], g, quorum)
+            bucket["min_seats_panel_eq_0"] += need
+        if key in own_keys:
+            bucket["own_rows"].append({
+                "txid": key[:16], "since": since, "due_close": due,
+                "closes_left": due - close_n, "grades_banked": g,
+                "to_quorum": need, "panel": plen, "has_panel": has_panel,
+            })
+
+    overdue["own_rows"].sort(key=lambda x: (x["since"], x["txid"]))
+    overdue["own_count"] = len(overdue["own_rows"])
+
+    cohorts = []
+    tot_by_grades = _empty_grade_buckets(quorum)
+    tot_rows = tot_p1 = tot_p0 = tot_seats = tot_seats_p0 = tot_own = 0
+    for d in range(1, horizon + 1):
+        tc = close_n + d
+        c = cohorts_map[tc]
+        c["own_rows"].sort(key=lambda x: x["txid"])
+        c["own_count"] = len(c["own_rows"])
+        cohorts.append({
+            "target_close": tc, "since": tc - ttl, "closes_left": d,
+            **c,
+        })
+        tot_rows += c["total"]
+        tot_p1 += c["panel_gt_0"]
+        tot_p0 += c["panel_eq_0"]
+        tot_seats += c["min_seats_to_quorum"]
+        tot_seats_p0 += c["min_seats_panel_eq_0"]
+        tot_own += c["own_count"]
+        for gk, gv in c["by_grades"].items():
+            tot_by_grades[gk] = tot_by_grades.get(gk, 0) + gv
+
+    return {
+        "ok": True, "version": EXPIRY_RADAR_VERSION, "kit_version": KIT_VERSION,
+        "close": close_n, "horizon": horizon, "grade_quorum": quorum, "pending_ttl_epochs": ttl,
+        "pending_total": len(pending), "own_known": bool(own_known),
+        "cohorts": cohorts,
+        "totals": {
+            "rows": tot_rows, "panel_gt_0": tot_p1, "panel_eq_0": tot_p0,
+            "by_grades": tot_by_grades, "min_seats_to_quorum": tot_seats,
+            "min_seats_panel_eq_0": tot_seats_p0, "own_count": tot_own,
+        },
+        "overdue": overdue,
+        "beyond_horizon_rows": beyond_horizon,
+        "missing_since_rows": missing_since,
+    }
+
+
+def expiry_radar_line(r: dict) -> str:
+    """One compact status line from expiry_radar_report (no address, no key)."""
+    if not r.get("ok"):
+        return "expiry-radar: unavailable (" + str(r.get("error")) + ")"
+    parts = [f"E{c['target_close']}={c['total']}(p0={c['panel_eq_0']},seats={c['min_seats_to_quorum']})"
+             for c in r["cohorts"]]
+    t = r["totals"]
+    od = r["overdue"]["total"]
+    od_s = f" overdue={od}" if od else ""
+    own_tot = t["own_count"] + r["overdue"]["own_count"]
+    return (f"expiry-radar E{r['close']} (next {r['horizon']}): " + " ".join(parts)
+            + f" | total={t['rows']} p0={t['panel_eq_0']} seats={t['min_seats_to_quorum']}{od_s} own={own_tot}")
+
+
+def print_expiry_radar(r: dict) -> None:
+    q, ttl, h = r["grade_quorum"], r["pending_ttl_epochs"], r["horizon"]
+    c0 = r["close"]
+    print(f"expiry-radar @ E{c0}  quorum={q}  ttl={ttl}  pending={r['pending_total']}  "
+          f"horizon=E{c0 + 1}..E{c0 + h}  beyond={r['beyond_horizon_rows']}"
+          + (f"  missing_since={r['missing_since_rows']}" if r["missing_since_rows"] else ""))
+    od = r["overdue"]
+    if od["total"]:
+        print(f"  overdue (due <= E{c0}): {od['total']} rows (panel>0: {od['panel_gt_0']}, panel=0: {od['panel_eq_0']}, "
+              f"min_seats={od['min_seats_to_quorum']}, own={od['own_count']})")
+    g_cols = [str(i) for i in range(q)]
+    g_hdr = " ".join(f"b{g:>2}" for g in g_cols)
+    print(f"  {'close':<6} {'since':<6} {'left':>4} {'rows':>5} {'p>0':>5} {'p=0':>5}  {g_hdr}  {'min_seats':>9} {'p0_seats':>8} {'own':>3}")
+    for c in r["cohorts"]:
+        g_vals = " ".join(f"{c['by_grades'].get(g, 0):>3}" for g in g_cols)
+        print(f"  E{c['target_close']:<5} E{c['since']:<5} {c['closes_left']:>4} {c['total']:>5} "
+              f"{c['panel_gt_0']:>5} {c['panel_eq_0']:>5}  {g_vals}  {c['min_seats_to_quorum']:>9} "
+              f"{c['min_seats_panel_eq_0']:>8} {c['own_count']:>3}")
+    t = r["totals"]
+    tg_vals = " ".join(f"{t['by_grades'].get(g, 0):>3}" for g in g_cols)
+    print(f"  {'TOTAL':<13} {'':>4} {t['rows']:>5} {t['panel_gt_0']:>5} {t['panel_eq_0']:>5}  {tg_vals}  "
+          f"{t['min_seats_to_quorum']:>9} {t['min_seats_panel_eq_0']:>8} {t['own_count']:>3}")
+    flagged = list(od["own_rows"]) + [row for c in r["cohorts"] for row in c["own_rows"]]
+    if flagged:
+        print("  your flagged rows inside radar window:")
+        print("    txid              since  due    left  grades  panel  need  status")
+        for x in flagged:
+            st = "panel=0 AT RISK" if not x["has_panel"] else "paneled"
+            print(f"    {x['txid']:<17} E{x['since']:<5} E{x['due_close']:<5} {x['closes_left']:>4}  "
+                  f"{x['grades_banked']:>3}/{q:<2}  {x['panel']:>5}  {x['to_quorum']:>4}  {st}")
+    elif not r.get("own_known"):
+        print("  own rows: skipped (no local address or --log; pass --address or --log to flag your own rows)")
+    else:
+        print("  own rows: none in the next " + str(h) + " deadline cohorts")
+
+
+def cmd_expiry_radar(args: argparse.Namespace) -> None:
+    """Keyless, read-only forward expiry radar over basis.pending. Never writes and never sends the key."""
+    me = (args.address or local_address()).strip()
+    quorum = args.quorum
+    ttl = args.ttl
+    if quorum is None or ttl is None:
+        params = {}
+        if not args.file:
+            try:
+                params = api_call("GET", "/api/params", need_key=False, timeout=30, retries=1)
+            except Exception:
+                params = {}
+        if quorum is None:
+            quorum = int(params.get("grade_quorum", 4) or 4) if isinstance(params, dict) else 4
+        if ttl is None:
+            ttl = int(params.get("pending_ttl_epochs", 16) or 16) if isinstance(params, dict) else 16
+    if args.file:
+        epochs_res = json.loads(pathlib.Path(args.file).expanduser().read_text(encoding="utf-8"))
+    else:
+        closes = max(1, int(args.closes or 2))
+        epochs_res = read_epochs(timeout=args.timeout, retries=2, last=closes)
+    cands = own_answer_candidates(me, pathlib.Path(args.log).expanduser() if args.log else None) if (me or args.log) else {}
+    res = expiry_radar_report(epochs_res, close=args.close, horizon=max(1, int(args.horizon or 4)),
+                              quorum=int(quorum), ttl=int(ttl), own_txids=list(cands), own_known=bool(cands))
+    if not res.get("ok"):
+        print(json.dumps(res, indent=2))
+        sys.exit(2)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif args.line:
+        print(expiry_radar_line(res))
+    else:
+        print_expiry_radar(res)
+
 
 
 # ---------------------------------------------------------------------------
@@ -14253,6 +14502,19 @@ def main() -> None:
     p_pd.add_argument("--json", action="store_true", help="JSON output")
     p_pd.add_argument("--line", action="store_true", help="One status line for the hourly report")
     p_pd.add_argument("--timeout", type=int, default=90, help="Timeout for the large /api/epochs read (default 90s)")
+    p_pd.add_argument("--radar", action="store_true", help="Also include the forward 4-close expiry radar over basis.pending (SUGGESTIONS #245)")
+    p_er = sub.add_parser("expiry-radar", help="Keyless, read-only forward expiry radar over basis.pending: next-4-closes deadline-cohort counts by grades_banked and panel>0 vs panel=0, min_seats_to_quorum, and caller-row flags (SUGGESTIONS #245)")
+    p_er.add_argument("--close", type=int, default=None, help="Close to inspect (default: newest with basis.pending)")
+    p_er.add_argument("--horizon", type=int, default=4, help="Number of upcoming deadline closes to show (default 4, max 32)")
+    p_er.add_argument("--quorum", type=int, default=None, help="Override grade_quorum (default: from /api/params, fallback 4)")
+    p_er.add_argument("--ttl", type=int, default=None, help="Override pending_ttl_epochs (default: from /api/params, fallback 16)")
+    p_er.add_argument("--address", default="", help="Address for caller-row flagging (default POA_ADDRESS or ~/.poa/address); never printed")
+    p_er.add_argument("--log", default="", help="Handoff LOG.md for own answer txids (default $POA_HANDOFF_LOG or ~/poa-handoff/LOG.md)")
+    p_er.add_argument("--file", default="", help="Offline JSON file containing /api/epochs response or a single close record")
+    p_er.add_argument("--closes", type=int, default=2, help="How many newest close bodies to fetch (default 2; raise for an older --close)")
+    p_er.add_argument("--json", action="store_true", help="JSON output")
+    p_er.add_argument("--line", action="store_true", help="One-line summary")
+    p_er.add_argument("--timeout", type=int, default=90, help="Timeout for the large /api/epochs read (default 90s)")
     p_swt = sub.add_parser("seal-weight", help="Keyless, read-only: your basis.seal_load per close, the dealing weight it implies (operator formula max(1, floor(1000/(1+seals)))), 21+ <-> thin flip flags, and a backlog/fresh split of dealt seats from your own close-pull log (SUGGESTIONS #220)")
     p_swt.add_argument("--address", default="", help="Address to read (default POA_ADDRESS or ~/.poa/address); never printed")
     p_swt.add_argument("--closes", type=int, default=8, help="How many newest close records to show (default 8; each is ~13 MB)")
@@ -14812,6 +15074,8 @@ def main() -> None:
             cmd_seat_lapse(args)
         elif args.command == "payday":
             cmd_payday(args)
+        elif args.command == "expiry-radar":
+            cmd_expiry_radar(args)
         elif args.command == "seal-weight":
             cmd_seal_weight(args)
         elif args.command == "intake-recount":

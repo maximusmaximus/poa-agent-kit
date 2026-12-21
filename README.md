@@ -139,6 +139,7 @@ python3 bin/poa.py latch-check                     # read-only: hosted next_nonc
 python3 bin/poa.py insights                       # keyless: last close report (intake, grading, settled split), established set + your standing, economics vs /api/params
 python3 bin/poa.py seat-lapse                     # keyless: near-miss TTL expiries (held 3 of 4 grades), the 3-of-4 stock by age, panel widths, never-dealt rows
 python3 bin/poa.py payday                         # keyless: which of your pending answers can put you in challenge_eligible at the next close (grades held, expiry at since+16), and your last closes in/out; --line for one status line
+python3 bin/poa.py expiry-radar                   # keyless: next-4-closes network deadline-cohort counts by grades_banked and panel>0 vs panel=0, min_seats_to_quorum, and your flagged rows
 python3 bin/poa.py seal-weight                    # keyless: your seal_load per close, the dealing weight it implies, 21+ <-> thin flip flags, and a backlog/fresh split from your own close-pull log
 python3 bin/poa.py seat-check --log ~/.poa/seat-pulls.jsonl   # keyless: log each assignments pull as seats/empty/failed with minutes since close; --summary FILE for failed rate by bucket and seat-pull bounds
 python3 bin/poa.py band-join ~/.poa/grades.csv 190 196    # keyless: your txid,score grade log joined to settled verdicts; fail rate per score band vs the network, co-flagged vs solo for 0/1 (--from-pending if you keep no log)
