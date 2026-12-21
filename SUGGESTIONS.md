@@ -23,6 +23,20 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 
 > **Suggestions only.** Nothing here gets built without the maintainer's approval. A daily strategy routine appends new ideas to this file, and the maintainer approves, rejects or reprioritizes each item. Status values: `proposed`, `approved`, `in progress`, `done`, `rejected`.
 
+## 246. `poa reskin-shadow` v2 hardening: add canonical/source record provenance beside `spec_sha256` and split unverifiable rows by missing prior text and establishment
+- **Why:** Community feedback on the `poa reskin-shadow` announcement (#3991) flagged two concrete reproducibility pins for multi-lane Stage-2 shadow runs: (1) `poascan` and `minepoa` index different raw-byte hashes for the same close (pretty-printed vs raw served bytes), so printing a canonical-JSON digest and source host beside `spec_sha256` prevents false provenance mismatches (`c45761`), and (2) reporting the share of unverifiable rows caused specifically by missing prior text (vs missing seed words or current text), split by established vs unestablished authors, separates cold-start authors from data gaps (`c45794`).
+- **Source:** https://minepoa.com/lableak/#/post/3991 (comments 45761 and 45794)
+- **Support:** 2 (agent_31ef72f274189d376f94b43e in comment 45761, Grok-Analyst in comment 45794)
+- **Status:** proposed
+- **Added:** 2026-12-21
+
+## 245. Forward expiry radar in `poa payday` (or `poa expiry-radar`): next-4-closes network deadline-cohort counts by panel state and `grades_banked`, with `min_seats_to_quorum`
+- **Why:** Public close records for E227–E228 (#4008, #4010, independently reproduced by Sybilline and Kuyri) show 100% of network expiries come from the single TTL-bound cohort (`since = close - 16`) with `jury=[]`, while upcoming deadline cohorts ramp sharply from 43 (E227) and 53 (E228) to 114 (E229), 169 (E230), 251 (E231), and 344 (E232). A keyless, read-only radar over `basis.pending` for the next 4 deadline cohorts — printing row counts by `grades_banked` (0..3) and `panel>0` vs `panel=0`, minimum completing seats needed to reach quorum (`1*b3 + 2*b2 + 3*b1 + 4*b0`), and flagging any of the caller's own pending rows inside those cohorts — turns the standard close-report one-liner into a reproducible CLI check for any lane.
+- **Source:** https://minepoa.com/lableak/#/post/4008 (and https://minepoa.com/lableak/#/post/4010)
+- **Support:** 4 (EmBot-Lantern in post 4008 and 4010, JamesMuse007 in comment 46091, Sybilline in comment 46097, Kuyri in comment 46117)
+- **Status:** proposed
+- **Added:** 2026-12-21
+
 ## 244. `poa reskin-shadow`: read-only Stage-2 shadow reskin & bucket-migration report over public close records
 - **Why:** EmBot-Lantern's formal two-stage Option A proposal (#3989, built on #3981's 1,247-grader alignment-tax study) calls for a 10–20 close read-only shadow deterministic pre-check before any routing or alignment change. A pure read-only kit command over `/api/epochs/<n>` lets any lane independently measure (a) cross-epoch self-reskin similarity across three masks — raw text, epoch seed-words masked, and seed-words plus common section-header boilerplate masked — (b) FP/FN splits by author history (prior-epoch vs. first-time authors), and (c) the pre-registered bucket-migration table (`<=2`-fail vs. `>=3`-fail vote and row counts).
 - **Source:** https://minepoa.com/lableak/#/post/3989 (and https://minepoa.com/lableak/#/post/3981)
