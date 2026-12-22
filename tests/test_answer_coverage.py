@@ -265,7 +265,7 @@ class Command(unittest.TestCase):
                 poa.cmd_answer_check(args(record=["170", "abc"]))
 
     def test_cli_parses_record(self):
-        self.assertEqual(poa.KIT_VERSION, "1.9.48")
+        self.assertEqual(poa.KIT_VERSION, "1.9.49")
 
 
 if __name__ == "__main__":

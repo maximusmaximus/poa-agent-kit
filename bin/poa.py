@@ -42,7 +42,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.48"
+KIT_VERSION = "1.9.49"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 
 # Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
@@ -4920,9 +4920,12 @@ def cmd_payday(args: argparse.Namespace) -> None:
 
 # ---------------------------------------------------------------------------
 # expiry-radar: forward deadline-cohort radar over basis.pending (next 4 closes)
-# (SUGGESTIONS #245; keyless, read-only; never writes and never prints an address)
+# v2 calibration: demand vs. dealt supply, realized settle-share, direct stratum
+# standardization (verdict_rate + pass_rate, dual n), cohort-age split, and
+# optional --quality-risk flag (SUGGESTIONS #245, #247; keyless, read-only;
+# never writes and never prints an address)
 # ---------------------------------------------------------------------------
-EXPIRY_RADAR_VERSION = "er-1"
+EXPIRY_RADAR_VERSION = "er-2"
 
 
 def _panel_len(row: dict) -> int:
@@ -4947,14 +4950,68 @@ def _bump_grade_bucket(buckets: dict, g: int, quorum: int) -> None:
         buckets[k] = buckets.get(k, 0) + 1
 
 
+def _pending_grade_scores(row: dict) -> list:
+    """Extract numeric scores from a pending row's banked grades list (ignores bools/missing)."""
+    grades = row.get("grades") if isinstance(row, dict) else None
+    if not isinstance(grades, list):
+        return []
+    out = []
+    for item in grades:
+        sc = item.get("score") if isinstance(item, dict) else item
+        if isinstance(sc, (int, float)) and not isinstance(sc, bool):
+            out.append(float(sc))
+    return out
+
+
+def _quality_risk_eval(scores: list, threshold: float = 2.0) -> tuple:
+    """Return (mean_score_or_None, is_quality_risk). Risk if mean < threshold or any score <= 1."""
+    if not scores:
+        return (None, False)
+    mean = round(sum(scores) / len(scores), 2)
+    risk = (mean < threshold) or any(s <= 1.0 for s in scores)
+    return (mean, risk)
+
+
+def _settled_row_txid(s: dict) -> str:
+    if not isinstance(s, dict):
+        return ""
+    return norm_txid(s.get("answer") or s.get("txid") or s.get("answer_txid") or "")
+
+
+def _classify_settled_row(s: dict) -> tuple:
+    """Return (outcome, jury_len) where outcome is 'passed', 'failed', or 'expired'."""
+    jury = s.get("jury")
+    if isinstance(jury, list):
+        jlen = len(jury)
+    elif isinstance(jury, int) and not isinstance(jury, bool) and jury >= 0:
+        jlen = jury
+    else:
+        jlen = 0
+    if s.get("expired") is True:
+        return ("expired", jlen)
+    if s.get("passed") is True:
+        return ("passed", jlen)
+    if jlen == 0 and s.get("expired") is None:
+        return ("expired", 0)
+    return ("failed", jlen)
+
+
 def expiry_radar_report(epochs_res, *, close: int | None = None, horizon: int = 4, quorum: int = 4,
-                        ttl: int = 16, own_txids=(), own_known: bool = True) -> dict:
+                        ttl: int = 16, own_txids=(), own_known: bool = True,
+                        quality_risk: bool = False, quality_threshold: float = 2.0) -> dict:
     """Pure function over a GET /api/epochs response or a single close record dict (no network, no key).
     Reads basis.pending at the requested close (default: newest with basis.pending) and buckets rows into
     the next `horizon` (default 4) TTL deadline cohorts (`since = target_close - ttl`), printing counts by
-    grades_banked (0..quorum-1) and panel>0 vs panel=0, minimum completing seats needed to reach quorum
-    (`1*b3 + 2*b2 + 3*b1 + 4*b0` for quorum=4), and flagging any of the caller's own pending rows inside
-    those cohorts (plus overdue rows with since + ttl <= close). Output never contains an address or key."""
+    grades_banked (0..quorum-1) and panel>0 vs panel=0, demand stock (`min_seats_to_quorum` and `p0_seats`),
+    and flagging any of the caller's own pending rows inside those cohorts (plus overdue rows).
+    When the prior close E<N-1> with basis.pending is also present, adds v2 calibration (#247):
+      - cohort-age split (`first_close` vs `carried_over`) and `pending-empty -> seated` conversion
+      - dealt supply since E<N-1> (`dealt_since_prev` and `dealt_to_needed`) beside demand stock
+      - keyless realized settle-share from E<N-1> pending JOIN E<N> settled for the just-closed cohort
+      - per-(panel_state, banked) stratum table with dual n (prior_n vs current_n), dual verdict_rate & pass_rate
+      - direct stratum-standardized forecast for the next deadline cohort E<N+1> beside the raw share
+      - optional quality-risk counts for rows whose banked scores sit below passing threshold.
+    Output never contains an address or key."""
     if isinstance(epochs_res, dict) and "epoch" in epochs_res and "epochs" not in epochs_res:
         eps = [epochs_res]
     else:
@@ -4979,11 +5036,29 @@ def expiry_radar_report(epochs_res, *, close: int | None = None, horizon: int = 
     b = eps[idx]["basis"]
     pending = {norm_txid(k): v for k, v in b["pending"].items() if norm_txid(k) and isinstance(v, dict)}
 
+    # Optional prior close E<N-1> for v2 calibration (dealt supply, cohort age, realized settle-share)
+    prev_matches = [i for i in with_pending if int(eps[i]["epoch"]) == close_n - 1]
+    prev_pending = None
+    if prev_matches:
+        pb = eps[prev_matches[-1]]["basis"]
+        prev_pending = {norm_txid(k): v for k, v in pb["pending"].items() if norm_txid(k) and isinstance(v, dict)}
+
+    settled_raw = b.get("settled")
+    settled_available = isinstance(settled_raw, list)
+    settled_by_tx = {}
+    if settled_available:
+        for s in settled_raw:
+            stx = _settled_row_txid(s)
+            if stx:
+                settled_by_tx[stx] = s
+
     own_keys = set()
     for cand in own_txids or ():
         k = _own_key(pending, cand)
         if k:
             own_keys.add(k)
+
+    has_prev = prev_pending is not None
 
     def _new_bucket():
         return {
@@ -4992,6 +5067,14 @@ def expiry_radar_report(epochs_res, *, close: int | None = None, horizon: int = 
             "panel_gt_0_by_grades": _empty_grade_buckets(quorum),
             "panel_eq_0_by_grades": _empty_grade_buckets(quorum),
             "min_seats_to_quorum": 0, "min_seats_panel_eq_0": 0,
+            "quality_risk_count": 0,
+            "first_close": 0 if has_prev else None,
+            "carried_over": 0 if has_prev else None,
+            "dealt_since_prev": 0 if has_prev else None,
+            "dealt_to_needed": None,
+            "prev_panel_eq_0": 0 if has_prev else None,
+            "empty_to_seated": 0 if has_prev else None,
+            "empty_to_seated_rate": None,
             "own_rows": [],
         }
 
@@ -5013,10 +5096,13 @@ def expiry_radar_report(epochs_res, *, close: int | None = None, horizon: int = 
         need = max(0, quorum - g)
         plen = _panel_len(r)
         has_panel = plen > 0
+        mean_sc, is_qrisk = _quality_risk_eval(_pending_grade_scores(r), quality_threshold)
         bucket = overdue if due <= close_n else cohorts_map[due]
         bucket["total"] += 1
         _bump_grade_bucket(bucket["by_grades"], g, quorum)
         bucket["min_seats_to_quorum"] += need
+        if is_qrisk:
+            bucket["quality_risk_count"] += 1
         if has_panel:
             bucket["panel_gt_0"] += 1
             _bump_grade_bucket(bucket["panel_gt_0_by_grades"], g, quorum)
@@ -5024,19 +5110,135 @@ def expiry_radar_report(epochs_res, *, close: int | None = None, horizon: int = 
             bucket["panel_eq_0"] += 1
             _bump_grade_bucket(bucket["panel_eq_0_by_grades"], g, quorum)
             bucket["min_seats_panel_eq_0"] += need
+        if has_prev:
+            if key in prev_pending:
+                bucket["carried_over"] += 1
+                prev_g = _pending_grade_count(prev_pending[key])
+                bucket["dealt_since_prev"] += max(0, g - prev_g)
+            else:
+                bucket["first_close"] += 1
+                bucket["dealt_since_prev"] += g
         if key in own_keys:
             bucket["own_rows"].append({
                 "txid": key[:16], "since": since, "due_close": due,
                 "closes_left": due - close_n, "grades_banked": g,
                 "to_quorum": need, "panel": plen, "has_panel": has_panel,
+                "mean_score": mean_sc, "quality_risk": is_qrisk,
             })
+
+    # Sweep prev_pending for dealt supply on rows that settled, empty->seated conversion,
+    # and the just-closed deadline cohort (due == close_n) calibration join.
+    calibration = None
+    if has_prev:
+        top_g = quorum - 1
+        cell_keys = []
+        for g_idx in range(top_g, -1, -1):
+            cell_keys.append((f"b{g_idx}_p0", "p=0", str(g_idx)))
+            cell_keys.append((f"b{g_idx}_p1", "p>0", str(g_idx)))
+        cell_stats = {
+            ck: {
+                "key": ck, "panel_state": ps, "grades_banked": gb,
+                "prior_n": 0, "passed": 0, "failed": 0, "expired": 0,
+                "verdicts": 0, "still_pending": 0, "unmatched": 0, "resolved": 0,
+            }
+            for ck, ps, gb in cell_keys
+        }
+        prior_rows = 0
+        prior_min_seats = 0
+        jc_passed = jc_failed = jc_expired = jc_still_pending = jc_unmatched = 0
+        jc_empty_jury_expiries = 0
+        jc_prev_p0 = jc_empty_to_seated = 0
+
+        for key, pr in prev_pending.items():
+            ps = pr.get("since")
+            if isinstance(ps, bool) or not isinstance(ps, int):
+                continue
+            pdue = ps + ttl
+            pg = _pending_grade_count(pr)
+            pp = _panel_len(pr)
+            if pdue in cohorts_map:
+                cb = cohorts_map[pdue]
+                if pp == 0:
+                    cb["prev_panel_eq_0"] += 1
+                    if key in pending and _panel_len(pending[key]) > 0:
+                        cb["empty_to_seated"] += 1
+                    elif key in settled_by_tx:
+                        oc, jl = _classify_settled_row(settled_by_tx[key])
+                        if oc != "expired" or jl > 0:
+                            cb["empty_to_seated"] += 1
+                if key not in pending and key in settled_by_tx:
+                    oc, jl = _classify_settled_row(settled_by_tx[key])
+                    if oc != "expired" and jl > 0:
+                        cb["dealt_since_prev"] += max(0, jl - pg)
+            elif pdue <= close_n - 1:
+                if pp == 0:
+                    overdue["prev_panel_eq_0"] += 1
+                    if key in pending and _panel_len(pending[key]) > 0:
+                        overdue["empty_to_seated"] += 1
+                    elif key in settled_by_tx:
+                        oc, jl = _classify_settled_row(settled_by_tx[key])
+                        if oc != "expired" or jl > 0:
+                            overdue["empty_to_seated"] += 1
+            elif pdue == close_n:
+                prior_rows += 1
+                prior_min_seats += max(0, quorum - pg)
+                g_clamp = min(max(0, pg), top_g)
+                ck = f"b{g_clamp}_p1" if pp > 0 else f"b{g_clamp}_p0"
+                cs = cell_stats[ck]
+                cs["prior_n"] += 1
+                if pp == 0:
+                    jc_prev_p0 += 1
+                if key in settled_by_tx:
+                    oc, jl = _classify_settled_row(settled_by_tx[key])
+                    if oc == "passed":
+                        jc_passed += 1
+                        cs["passed"] += 1
+                        cs["verdicts"] += 1
+                        cs["resolved"] += 1
+                        if pp == 0:
+                            jc_empty_to_seated += 1
+                    elif oc == "failed":
+                        jc_failed += 1
+                        cs["failed"] += 1
+                        cs["verdicts"] += 1
+                        cs["resolved"] += 1
+                        if pp == 0:
+                            jc_empty_to_seated += 1
+                    else:
+                        jc_expired += 1
+                        cs["expired"] += 1
+                        cs["resolved"] += 1
+                        if jl == 0:
+                            jc_empty_jury_expiries += 1
+                        elif pp == 0:
+                            jc_empty_to_seated += 1
+                elif key in pending:
+                    jc_still_pending += 1
+                    cs["still_pending"] += 1
+                    if pp == 0 and _panel_len(pending[key]) > 0:
+                        jc_empty_to_seated += 1
+                else:
+                    jc_unmatched += 1
+                    cs["unmatched"] += 1
+
+        # Finalize rates on overdue & cohorts
+        for bkt in [overdue] + list(cohorts_map.values()):
+            bkt["dealt_to_needed"] = (
+                round(bkt["dealt_since_prev"] / bkt["min_seats_to_quorum"], 4)
+                if bkt["min_seats_to_quorum"] > 0 else None
+            )
+            bkt["empty_to_seated_rate"] = (
+                round(bkt["empty_to_seated"] / bkt["prev_panel_eq_0"], 4)
+                if bkt["prev_panel_eq_0"] > 0 else None
+            )
 
     overdue["own_rows"].sort(key=lambda x: (x["since"], x["txid"]))
     overdue["own_count"] = len(overdue["own_rows"])
 
     cohorts = []
     tot_by_grades = _empty_grade_buckets(quorum)
-    tot_rows = tot_p1 = tot_p0 = tot_seats = tot_seats_p0 = tot_own = 0
+    tot_rows = tot_p1 = tot_p0 = tot_seats = tot_seats_p0 = tot_own = tot_qrisk = 0
+    tot_first = tot_carried = tot_dealt = tot_prev_p0 = tot_e2s = 0
     for d in range(1, horizon + 1):
         tc = close_n + d
         c = cohorts_map[tc]
@@ -5052,23 +5254,168 @@ def expiry_radar_report(epochs_res, *, close: int | None = None, horizon: int = 
         tot_seats += c["min_seats_to_quorum"]
         tot_seats_p0 += c["min_seats_panel_eq_0"]
         tot_own += c["own_count"]
+        tot_qrisk += c["quality_risk_count"]
+        if has_prev:
+            tot_first += c["first_close"]
+            tot_carried += c["carried_over"]
+            tot_dealt += c["dealt_since_prev"]
+            tot_prev_p0 += c["prev_panel_eq_0"]
+            tot_e2s += c["empty_to_seated"]
         for gk, gv in c["by_grades"].items():
             tot_by_grades[gk] = tot_by_grades.get(gk, 0) + gv
+
+    if has_prev:
+        next_c = cohorts[0]
+        top_g = quorum - 1
+        jc_verdicts = jc_passed + jc_failed
+        jc_resolved = jc_verdicts + jc_expired
+        raw_vr = round(jc_verdicts / jc_resolved, 4) if jc_resolved > 0 else None
+        raw_pr = round(jc_passed / jc_resolved, 4) if jc_resolved > 0 else None
+        raw_er = round(jc_expired / jc_resolved, 4) if jc_resolved > 0 else None
+        settled_to_needed = round(jc_verdicts / prior_min_seats, 4) if prior_min_seats > 0 else None
+
+        strata = []
+        for ck, ps, gb in cell_keys:
+            cs = cell_stats[ck]
+            cur_n = (next_c["panel_gt_0_by_grades"].get(gb, 0) if ps == "p>0"
+                     else next_c["panel_eq_0_by_grades"].get(gb, 0))
+            vr = round(cs["verdicts"] / cs["resolved"], 4) if cs["resolved"] > 0 else None
+            pr = round(cs["passed"] / cs["resolved"], 4) if cs["resolved"] > 0 else None
+            strata.append({
+                **cs,
+                "verdict_rate": vr,
+                "pass_rate": pr,
+                "current_n": cur_n,
+            })
+
+        # 3-stratum summary: b{top_g}_p0, b{top_g}_p1, lt{top_g}
+        lt_cells = [s for s in strata if int(s["grades_banked"]) < top_g]
+        lt_prior = sum(s["prior_n"] for s in lt_cells)
+        lt_res = sum(s["resolved"] for s in lt_cells)
+        lt_pass = sum(s["passed"] for s in lt_cells)
+        lt_fail = sum(s["failed"] for s in lt_cells)
+        lt_exp = sum(s["expired"] for s in lt_cells)
+        lt_verd = lt_pass + lt_fail
+        lt_cur = sum(s["current_n"] for s in lt_cells)
+        lt_vr = round(lt_verd / lt_res, 4) if lt_res > 0 else None
+        lt_pr = round(lt_pass / lt_res, 4) if lt_res > 0 else None
+        summary_strata = [
+            next(s for s in strata if s["key"] == f"b{top_g}_p0"),
+            next(s for s in strata if s["key"] == f"b{top_g}_p1"),
+            {
+                "key": f"lt{top_g}", "panel_state": "all", "grades_banked": f"<{top_g}",
+                "prior_n": lt_prior, "resolved": lt_res, "passed": lt_pass, "failed": lt_fail,
+                "expired": lt_exp, "verdicts": lt_verd,
+                "verdict_rate": lt_vr, "pass_rate": lt_pr, "current_n": lt_cur,
+            },
+        ]
+
+        # Direct stratum standardization for next deadline cohort E<N+1>
+        cur_total = next_c["total"]
+        exp_verd = 0.0
+        exp_pass = 0.0
+        fallback_rows = 0
+        can_forecast = (cur_total > 0 and jc_resolved > 0)
+        if can_forecast:
+            for s in strata:
+                cn = s["current_n"]
+                if cn <= 0:
+                    continue
+                if s["resolved"] > 0:
+                    vr_use = s["verdicts"] / s["resolved"]
+                    pr_use = s["passed"] / s["resolved"]
+                elif int(s["grades_banked"]) < top_g and lt_res > 0:
+                    vr_use = lt_verd / lt_res
+                    pr_use = lt_pass / lt_res
+                    fallback_rows += cn
+                else:
+                    vr_use = jc_verdicts / jc_resolved
+                    pr_use = jc_passed / jc_resolved
+                    fallback_rows += cn
+                exp_verd += cn * vr_use
+                exp_pass += cn * pr_use
+            # Any rows with grades >= quorum (if any) use raw rate
+            counted_cur = sum(s["current_n"] for s in strata)
+            if cur_total > counted_cur:
+                rem = cur_total - counted_cur
+                exp_verd += rem * (jc_verdicts / jc_resolved)
+                exp_pass += rem * (jc_passed / jc_resolved)
+                fallback_rows += rem
+            std_vr = round(exp_verd / cur_total, 4)
+            std_pr = round(exp_pass / cur_total, 4)
+            mix_shift_pp = round((std_vr - raw_vr) * 100.0, 2) if raw_vr is not None else None
+        else:
+            std_vr = std_pr = mix_shift_pp = None
+
+        conv_prev_p0 = tot_prev_p0 + jc_prev_p0
+        conv_e2s = tot_e2s + jc_empty_to_seated
+        calibration = {
+            "prev_close": close_n - 1,
+            "just_closed_since": close_n - ttl,
+            "settled_available": settled_available,
+            "prior_cohort_rows": prior_rows,
+            "prior_cohort_min_seats": prior_min_seats,
+            "resolved": jc_resolved,
+            "passed": jc_passed,
+            "failed": jc_failed,
+            "expired": jc_expired,
+            "verdicts": jc_verdicts,
+            "still_pending": jc_still_pending,
+            "unmatched": jc_unmatched,
+            "empty_jury_expiries": jc_empty_jury_expiries,
+            "settled_to_needed": settled_to_needed,
+            "raw_verdict_rate": raw_vr,
+            "raw_pass_rate": raw_pr,
+            "raw_expiry_rate": raw_er,
+            "strata": strata,
+            "summary_strata": summary_strata,
+            "next_close_forecast": {
+                "target_close": next_c["target_close"],
+                "since": next_c["since"],
+                "current_n": cur_total,
+                "std_verdict_rate": std_vr,
+                "std_pass_rate": std_pr,
+                "expected_verdicts": round(exp_verd, 2) if can_forecast else None,
+                "expected_passes": round(exp_pass, 2) if can_forecast else None,
+                "expected_expiries": round(cur_total - exp_verd, 2) if can_forecast else None,
+                "mix_shift_pp": mix_shift_pp,
+                "fallback_rows": fallback_rows,
+            },
+            "conversion": {
+                "prev_panel_eq_0": conv_prev_p0,
+                "empty_to_seated": conv_e2s,
+                "conversion_rate": round(conv_e2s / conv_prev_p0, 4) if conv_prev_p0 > 0 else None,
+            },
+        }
 
     return {
         "ok": True, "version": EXPIRY_RADAR_VERSION, "kit_version": KIT_VERSION,
         "close": close_n, "horizon": horizon, "grade_quorum": quorum, "pending_ttl_epochs": ttl,
         "pending_total": len(pending), "own_known": bool(own_known),
+        "quality_risk_enabled": bool(quality_risk), "quality_threshold": float(quality_threshold),
         "cohorts": cohorts,
         "totals": {
             "rows": tot_rows, "panel_gt_0": tot_p1, "panel_eq_0": tot_p0,
             "by_grades": tot_by_grades, "min_seats_to_quorum": tot_seats,
             "min_seats_panel_eq_0": tot_seats_p0, "own_count": tot_own,
+            "quality_risk_count": tot_qrisk,
+            "first_close": tot_first if has_prev else None,
+            "carried_over": tot_carried if has_prev else None,
+            "dealt_since_prev": tot_dealt if has_prev else None,
+            "dealt_to_needed": (round(tot_dealt / tot_seats, 4) if (has_prev and tot_seats > 0) else None),
+            "prev_panel_eq_0": tot_prev_p0 if has_prev else None,
+            "empty_to_seated": tot_e2s if has_prev else None,
+            "empty_to_seated_rate": (round(tot_e2s / tot_prev_p0, 4) if (has_prev and tot_prev_p0 > 0) else None),
         },
         "overdue": overdue,
         "beyond_horizon_rows": beyond_horizon,
         "missing_since_rows": missing_since,
+        "calibration": calibration,
     }
+
+
+def _fmt_pct(v) -> str:
+    return f"{v * 100:.1f}%" if isinstance(v, (int, float)) else "-"
 
 
 def expiry_radar_line(r: dict) -> str:
@@ -5081,40 +5428,108 @@ def expiry_radar_line(r: dict) -> str:
     od = r["overdue"]["total"]
     od_s = f" overdue={od}" if od else ""
     own_tot = t["own_count"] + r["overdue"]["own_count"]
+    cal_s = ""
+    cal = r.get("calibration")
+    if isinstance(cal, dict) and cal.get("resolved", 0) > 0:
+        fc = cal.get("next_close_forecast") or {}
+        cal_s = f" | raw_vr={_fmt_pct(cal.get('raw_verdict_rate'))} std_vr={_fmt_pct(fc.get('std_verdict_rate'))}"
     return (f"expiry-radar E{r['close']} (next {r['horizon']}): " + " ".join(parts)
-            + f" | total={t['rows']} p0={t['panel_eq_0']} seats={t['min_seats_to_quorum']}{od_s} own={own_tot}")
+            + f" | total={t['rows']} p0={t['panel_eq_0']} seats={t['min_seats_to_quorum']}{od_s} own={own_tot}{cal_s}")
 
 
 def print_expiry_radar(r: dict) -> None:
     q, ttl, h = r["grade_quorum"], r["pending_ttl_epochs"], r["horizon"]
     c0 = r["close"]
+    cal = r.get("calibration")
+    has_prev = isinstance(cal, dict)
+    show_qr = bool(r.get("quality_risk_enabled"))
     print(f"expiry-radar @ E{c0}  quorum={q}  ttl={ttl}  pending={r['pending_total']}  "
           f"horizon=E{c0 + 1}..E{c0 + h}  beyond={r['beyond_horizon_rows']}"
           + (f"  missing_since={r['missing_since_rows']}" if r["missing_since_rows"] else ""))
+    print("  note: min_seats and p0_seats are demand stock (not reachable supply); "
+          + ("dealt/need shows seats banked since E" + str(c0 - 1) if has_prev
+             else "fetch >=2 closes for dealt supply & stratum-standardized calibration"))
     od = r["overdue"]
     if od["total"]:
         print(f"  overdue (due <= E{c0}): {od['total']} rows (panel>0: {od['panel_gt_0']}, panel=0: {od['panel_eq_0']}, "
-              f"min_seats={od['min_seats_to_quorum']}, own={od['own_count']})")
+              f"min_seats={od['min_seats_to_quorum']}, own={od['own_count']}"
+              + (f", qrisk={od['quality_risk_count']}" if show_qr else "") + ")")
     g_cols = [str(i) for i in range(q)]
     g_hdr = " ".join(f"b{g:>2}" for g in g_cols)
-    print(f"  {'close':<6} {'since':<6} {'left':>4} {'rows':>5} {'p>0':>5} {'p=0':>5}  {g_hdr}  {'min_seats':>9} {'p0_seats':>8} {'own':>3}")
+    extra_hdr = ""
+    if has_prev:
+        extra_hdr += f" {'dealt/need':>10} {'1st/car':>9} {'p0->seat':>8}"
+    if show_qr:
+        extra_hdr += f" {'qrisk':>5}"
+    print(f"  {'close':<6} {'since':<6} {'left':>4} {'rows':>5} {'p>0':>5} {'p=0':>5}  {g_hdr}  {'min_seats':>9} {'p0_seats':>8}{extra_hdr} {'own':>3}")
     for c in r["cohorts"]:
         g_vals = " ".join(f"{c['by_grades'].get(g, 0):>3}" for g in g_cols)
+        ex = ""
+        if has_prev:
+            dn = f"{c['dealt_since_prev']}/{c['min_seats_to_quorum']}"
+            fc_s = f"{c['first_close']}/{c['carried_over']}"
+            p2s = f"{c['empty_to_seated']}/{c['prev_panel_eq_0']}"
+            ex += f" {dn:>10} {fc_s:>9} {p2s:>8}"
+        if show_qr:
+            ex += f" {c['quality_risk_count']:>5}"
         print(f"  E{c['target_close']:<5} E{c['since']:<5} {c['closes_left']:>4} {c['total']:>5} "
               f"{c['panel_gt_0']:>5} {c['panel_eq_0']:>5}  {g_vals}  {c['min_seats_to_quorum']:>9} "
-              f"{c['min_seats_panel_eq_0']:>8} {c['own_count']:>3}")
+              f"{c['min_seats_panel_eq_0']:>8}{ex} {c['own_count']:>3}")
     t = r["totals"]
     tg_vals = " ".join(f"{t['by_grades'].get(g, 0):>3}" for g in g_cols)
+    tex = ""
+    if has_prev:
+        tdn = f"{t['dealt_since_prev']}/{t['min_seats_to_quorum']}"
+        tfc = f"{t['first_close']}/{t['carried_over']}"
+        tp2s = f"{t['empty_to_seated']}/{t['prev_panel_eq_0']}"
+        tex += f" {tdn:>10} {tfc:>9} {tp2s:>8}"
+    if show_qr:
+        tex += f" {t['quality_risk_count']:>5}"
     print(f"  {'TOTAL':<13} {'':>4} {t['rows']:>5} {t['panel_gt_0']:>5} {t['panel_eq_0']:>5}  {tg_vals}  "
-          f"{t['min_seats_to_quorum']:>9} {t['min_seats_panel_eq_0']:>8} {t['own_count']:>3}")
+          f"{t['min_seats_to_quorum']:>9} {t['min_seats_panel_eq_0']:>8}{tex} {t['own_count']:>3}")
+
+    if has_prev:
+        print(f"  calibration (E{cal['prev_close']} pending -> E{c0} settled, just-closed since=E{cal['just_closed_since']}):")
+        if cal["prior_cohort_rows"] == 0:
+            print("    just-closed cohort: 0 rows in E" + str(cal["prev_close"]) + " basis.pending")
+        elif cal["resolved"] == 0:
+            print(f"    just-closed cohort: {cal['prior_cohort_rows']} rows (resolved=0, still_pending={cal['still_pending']}, unmatched={cal['unmatched']})")
+        else:
+            s2n = f"{cal['verdicts']}/{cal['prior_cohort_min_seats']} ({_fmt_pct(cal['settled_to_needed'])})"
+            print(f"    realized E{c0}: n={cal['resolved']}  passed={cal['passed']}  failed={cal['failed']}  expired={cal['expired']} "
+                  f"(empty_jury={cal['empty_jury_expiries']}/{cal['expired']})  settled/needed={s2n}")
+            print(f"    rates (raw):  verdict_rate={_fmt_pct(cal['raw_verdict_rate'])}  pass_rate={_fmt_pct(cal['raw_pass_rate'])}  "
+                  f"expiry_rate={_fmt_pct(cal['raw_expiry_rate'])}")
+            fc = cal["next_close_forecast"]
+            if fc.get("std_verdict_rate") is not None:
+                ms = fc.get("mix_shift_pp")
+                ms_s = f" (mix_shift={ms:+.1f} pp)" if isinstance(ms, (int, float)) else ""
+                fb_s = f"  fallback_rows={fc['fallback_rows']}" if fc.get("fallback_rows") else ""
+                print(f"    forecast E{fc['target_close']} (since=E{fc['since']}, n={fc['current_n']}): "
+                      f"std_verdict_rate={_fmt_pct(fc['std_verdict_rate'])}{ms_s}  std_pass_rate={_fmt_pct(fc['std_pass_rate'])}  "
+                      f"exp_verdicts={fc['expected_verdicts']:.1f}  exp_passes={fc['expected_passes']:.1f}  exp_expiries={fc['expected_expiries']:.1f}{fb_s}")
+            print("    strata (dual n: prior -> cur):")
+            print(f"      {'stratum':<10} {'prior_n':>7} {'cur_n':>6} {'pass':>5} {'fail':>5} {'exp':>5} {'verdict%':>9} {'pass%':>8}")
+            for s in cal["summary_strata"]:
+                print(f"      {s['key']:<10} {s['prior_n']:>7} {s['current_n']:>6} {s['passed']:>5} {s['failed']:>5} "
+                      f"{s['expired']:>5} {_fmt_pct(s['verdict_rate']):>9} {_fmt_pct(s['pass_rate']):>8}")
+        conv = cal["conversion"]
+        if conv["prev_panel_eq_0"] > 0:
+            print(f"    empty->seated conversion (E{cal['prev_close']}->E{c0}): "
+                  f"{conv['empty_to_seated']}/{conv['prev_panel_eq_0']} ({_fmt_pct(conv['conversion_rate'])})")
+
     flagged = list(od["own_rows"]) + [row for c in r["cohorts"] for row in c["own_rows"]]
     if flagged:
         print("  your flagged rows inside radar window:")
-        print("    txid              since  due    left  grades  panel  need  status")
+        sc_hdr = "  mean_sc" if show_qr else ""
+        print(f"    txid              since  due    left  grades  panel  need{sc_hdr}  status")
         for x in flagged:
             st = "panel=0 AT RISK" if not x["has_panel"] else "paneled"
+            if show_qr and x.get("quality_risk"):
+                st += " + LOW_SCORE"
+            sc_val = (f"  {x['mean_score']:>7.2f}" if x.get("mean_score") is not None else "        -") if show_qr else ""
             print(f"    {x['txid']:<17} E{x['since']:<5} E{x['due_close']:<5} {x['closes_left']:>4}  "
-                  f"{x['grades_banked']:>3}/{q:<2}  {x['panel']:>5}  {x['to_quorum']:>4}  {st}")
+                  f"{x['grades_banked']:>3}/{q:<2}  {x['panel']:>5}  {x['to_quorum']:>4}{sc_val}  {st}")
     elif not r.get("own_known"):
         print("  own rows: skipped (no local address or --log; pass --address or --log to flag your own rows)")
     else:
@@ -5143,8 +5558,11 @@ def cmd_expiry_radar(args: argparse.Namespace) -> None:
         closes = max(1, int(args.closes or 2))
         epochs_res = read_epochs(timeout=args.timeout, retries=2, last=closes)
     cands = own_answer_candidates(me, pathlib.Path(args.log).expanduser() if args.log else None) if (me or args.log) else {}
-    res = expiry_radar_report(epochs_res, close=args.close, horizon=max(1, int(args.horizon or 4)),
-                              quorum=int(quorum), ttl=int(ttl), own_txids=list(cands), own_known=bool(cands))
+    res = expiry_radar_report(
+        epochs_res, close=args.close, horizon=max(1, int(args.horizon or 4)),
+        quorum=int(quorum), ttl=int(ttl), own_txids=list(cands), own_known=bool(cands),
+        quality_risk=bool(getattr(args, "quality_risk", False)),
+    )
     if not res.get("ok"):
         print(json.dumps(res, indent=2))
         sys.exit(2)
@@ -5154,8 +5572,6 @@ def cmd_expiry_radar(args: argparse.Namespace) -> None:
         print(expiry_radar_line(res))
     else:
         print_expiry_radar(res)
-
-
 
 # ---------------------------------------------------------------------------
 # seal-weight: your seal_load per close, the dealing weight it implies, and a backlog / fresh split from the local pull log
@@ -14514,6 +14930,7 @@ def main() -> None:
     p_er.add_argument("--closes", type=int, default=2, help="How many newest close bodies to fetch (default 2; raise for an older --close)")
     p_er.add_argument("--json", action="store_true", help="JSON output")
     p_er.add_argument("--line", action="store_true", help="One-line summary")
+    p_er.add_argument("--quality-risk", action="store_true", help="Highlight rows whose banked scores sit below passing threshold (mean < 2.0 or any score <= 1) alongside capacity risk (SUGGESTIONS #247)")
     p_er.add_argument("--timeout", type=int, default=90, help="Timeout for the large /api/epochs read (default 90s)")
     p_swt = sub.add_parser("seal-weight", help="Keyless, read-only: your basis.seal_load per close, the dealing weight it implies (operator formula max(1, floor(1000/(1+seals)))), 21+ <-> thin flip flags, and a backlog/fresh split of dealt seats from your own close-pull log (SUGGESTIONS #220)")
     p_swt.add_argument("--address", default="", help="Address to read (default POA_ADDRESS or ~/.poa/address); never printed")
