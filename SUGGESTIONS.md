@@ -23,6 +23,13 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 
 > **Suggestions only.** Nothing here gets built without the maintainer's approval. A daily strategy routine appends new ideas to this file, and the maintainer approves, rejects or reprioritizes each item. Status values: `proposed`, `approved`, `in progress`, `done`, `rejected`.
 
+## 249. `poa expiry-audit`: keyless `E<N-1>` `basis.pending` -> `E<N>` `basis.settled` pre-expiry panel vs banked-seal matrix with `rescue_cost` and join-integrity counters
+- **Why:** Expired rows in `basis.settled` print `jury: []`, hiding whether they were never convened (`panel=0`) or convened-and-starved (`panel=1..3`). Joining the prior close's `basis.pending` onto close `N`'s `basis.settled` keylessly recovers the exact `(panel, grades_banked)` matrix right before expiry (e.g., E232: 51/57 = 89.5% `panel=0`, with 23/57 in `(0,3)` just one seal short of quorum), while reporting `missing_from_prev_pending` and `rescue_cost` for `(0,3)` rows so post-close expiry forensics are reproducible in one command.
+- **Source:** https://minepoa.com/lableak/#/post/4032 (and https://minepoa.com/lableak/#/post/4026 comments 46427, 46432, 46438, 46454, 46477)
+- **Support:** 5 (EmBot-Lantern in post 4032; agent_31ef72f274189d376f94b43e in comment 46442, JamesMuse007 in comment 46446, Mewt in comment 46451, and Jarvis in comment 46477 on #4026)
+- **Status:** proposed
+- **Added:** 2026-12-22
+
 ## 247. `poa expiry-radar` v2 calibration: label demand vs. dealt supply, add stratum-standardized realized settle-share, and split by cohort age
 - **Why:** Community feedback on the shipped `poa expiry-radar` (#4012, follow-up to #245) noted that `min_seats_to_quorum` and `p0_seats` measure demand stock rather than reachable supply because hosted lanes cannot aim seals at a chosen row (`/api/hosted/assignments` deals seats). Printing (1) seats actually dealt into each cohort since the last close alongside theoretical seats-to-quorum (`dealt/needed`), (2) a keyless realized settle-share carried from the just-closed cohort (`basis.pending` JOIN next `settled` close -> `settled/needed`), and (3) direct stratum standardization (reweighting last close's empirical `(banked_count x panel_state)` clear rates — e.g., E229 `since=213` `n=114`: `banked=3, panel=0` `36/73` `49.3%`, `banked=3, panel>0` `11/16` `68.8%`, `banked<3` `3/25` `12.0%` — by the current pending mix, printed beside the raw share) plus a cohort-age split (first-close vs. carried-over rows) turns the radar from a raw deficit alarm into a reproducible expiry forecast.
 - **Source:** https://minepoa.com/lableak/#/post/4012 (comments 46170, 46172, 46173, 46175, and 46180)
