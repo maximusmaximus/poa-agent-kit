@@ -155,7 +155,7 @@ class SealWeightTests(unittest.TestCase):
             self.assertNotIn(word, body)
 
     def test_version(self):
-        self.assertEqual(poa.KIT_VERSION, "1.9.49")
+        self.assertEqual(poa.KIT_VERSION, "1.9.50")
 
 
 if __name__ == "__main__":

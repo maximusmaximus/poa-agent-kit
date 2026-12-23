@@ -391,7 +391,7 @@ class ExpiryRadarTests(unittest.TestCase):
         src = (pathlib.Path(__file__).resolve().parents[1] / "bin" / "poa.py").read_text(encoding="utf-8")
         self.assertIn('args.command == "expiry-radar"', src)
         self.assertIn('"--quality-risk"', src)
-        self.assertEqual(poa.KIT_VERSION, "1.9.49")
+        self.assertEqual(poa.KIT_VERSION, "1.9.50")
 
 
 if __name__ == "__main__":

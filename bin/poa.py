@@ -42,7 +42,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.49"
+KIT_VERSION = "1.9.50"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 
 # Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
@@ -5572,6 +5572,397 @@ def cmd_expiry_radar(args: argparse.Namespace) -> None:
         print(expiry_radar_line(res))
     else:
         print_expiry_radar(res)
+
+# ---------------------------------------------------------------------------
+# expiry-audit: keyless E<N-1> basis.pending -> E<N> basis.settled pre-expiry
+# (panel, grades_banked) matrix, 3-bucket decomposition, rescue_cost,
+# join-integrity counters, and cross-close panel=0 persistence/monotonicity
+# (SUGGESTIONS #249; keyless, read-only; never writes and never prints an address)
+# ---------------------------------------------------------------------------
+EXPIRY_AUDIT_VERSION = "ea-1"
+
+
+def _load_audit_epochs(epochs_res) -> list:
+    """Normalize /api/epochs response, list of closes, or {prev, curr} dict to an epoch list."""
+    if isinstance(epochs_res, dict) and "prev" in epochs_res and "curr" in epochs_res:
+        eps = [e for e in (epochs_res.get("prev"), epochs_res.get("curr")) if isinstance(e, dict) and "epoch" in e]
+        return sorted(eps, key=lambda e: int(e["epoch"]))
+    if isinstance(epochs_res, dict) and "epoch" in epochs_res and "epochs" not in epochs_res:
+        return [epochs_res]
+    return _epoch_list(epochs_res)
+
+
+def expiry_audit_report(epochs_res, *, close: int | None = None, quorum: int = 4, ttl: int = 16) -> dict:
+    """Pure function over two consecutive close records E<N-1> and E<N> (no network, no key).
+    Joins E<N> basis.settled (keyed by r["answer"], fallback txid) onto E<N-1> basis.pending to recover
+    the pre-expiry (panel, grades_banked) matrix for expired rows, 3-bucket expiry decomposition
+    (sub-one-short, one-short unanimous, one-short split), rescue_cost for (0, quorum-1) and all expired
+    rows, join-integrity counters (including missing_from_prev_pending and empty-jury invariant), and
+    cross-close panel=0 persistence & banked-grade monotonicity. Never contains an address or key."""
+    q = max(1, int(quorum))
+    one_short = max(0, q - 1)
+    eps = _load_audit_epochs(epochs_res)
+    with_settled = [i for i, e in enumerate(eps)
+                    if isinstance(e.get("basis"), dict) and isinstance(e["basis"].get("settled"), list)]
+    if not with_settled:
+        return {"ok": False, "error": "no close record with basis.settled in the /api/epochs response"}
+    if close is not None:
+        matches = [i for i in with_settled if int(eps[i]["epoch"]) == int(close)]
+        if not matches:
+            have = [int(eps[i]["epoch"]) for i in with_settled]
+            return {"ok": False, "error": f"close E{close} with basis.settled is not in the fetched window (have {have})"}
+        curr_idx = matches[-1]
+    else:
+        curr_idx = with_settled[-1]
+    curr_ep = eps[curr_idx]
+    curr_n = int(curr_ep["epoch"])
+    prev_n = curr_n - 1
+    prev_matches = [e for e in eps
+                    if int(e.get("epoch", -1)) == prev_n
+                    and isinstance(e.get("basis"), dict)
+                    and isinstance(e["basis"].get("pending"), dict)]
+    if not prev_matches:
+        have = [int(e.get("epoch", -1)) for e in eps if isinstance(e.get("basis"), dict) and isinstance(e["basis"].get("pending"), dict)]
+        return {"ok": False, "error": f"prior close E{prev_n} with basis.pending is required to audit E{curr_n} (have pending for {have})"}
+    prev_ep = prev_matches[-1]
+
+    prev_pending = {norm_txid(k): v for k, v in prev_ep["basis"]["pending"].items()
+                    if isinstance(v, dict) and norm_txid(k)}
+    curr_basis = curr_ep["basis"]
+    curr_settled = curr_basis["settled"]
+    curr_pending_raw = curr_basis.get("pending")
+    has_curr_pending = isinstance(curr_pending_raw, dict)
+    curr_pending = ({norm_txid(k): v for k, v in curr_pending_raw.items()
+                     if isinstance(v, dict) and norm_txid(k)} if has_curr_pending else {})
+
+    settled_total = 0
+    passed_total = 0
+    failed_total = 0
+    expired_total = 0
+    joined_from_prev = 0
+    missing_from_prev = 0
+    expired_joined = 0
+    expired_missing = 0
+    expired_empty_jury = 0
+    expired_with_jury = 0
+
+    settled_outcomes = {}
+    matrix_counts = {}
+    banked_hist = _empty_grade_buckets(q)
+    by_kind = {}
+    p0_expired = 0
+    pgt0_expired = 0
+
+    sub_one_short = 0
+    one_short_unanimous = 0
+    one_short_split = 0
+    at_or_above_quorum = 0
+
+    p0_one_short_rows = 0
+    all_one_short_rows = 0
+    all_expired_seals = 0
+
+    for s in curr_settled:
+        if not isinstance(s, dict):
+            continue
+        settled_total += 1
+        tid = _settled_row_txid(s)
+        outcome, jlen = _classify_settled_row(s)
+        if tid:
+            settled_outcomes[tid] = outcome
+        if outcome == "passed":
+            passed_total += 1
+        elif outcome == "failed":
+            failed_total += 1
+        else:
+            expired_total += 1
+            if jlen == 0:
+                expired_empty_jury += 1
+            else:
+                expired_with_jury += 1
+
+        pr = prev_pending.get(tid) if tid else None
+        if pr is not None:
+            joined_from_prev += 1
+        else:
+            missing_from_prev += 1
+
+        if outcome != "expired":
+            continue
+
+        if pr is None:
+            expired_missing += 1
+            continue
+
+        expired_joined += 1
+        panel = _panel_len(pr)
+        grades_raw = pr.get("grades")
+        banked = len(grades_raw) if isinstance(grades_raw, list) else 0
+        scores = _pending_grade_scores(pr)
+        kind = str(pr.get("kind") or s.get("kind") or "unknown")
+        by_kind[kind] = by_kind.get(kind, 0) + 1
+
+        key = (panel, banked)
+        matrix_counts[key] = matrix_counts.get(key, 0) + 1
+        _bump_grade_bucket(banked_hist, banked, q)
+        if panel == 0:
+            p0_expired += 1
+        else:
+            pgt0_expired += 1
+
+        if banked < one_short:
+            sub_one_short += 1
+        elif banked == one_short:
+            all_one_short_rows += 1
+            if panel == 0:
+                p0_one_short_rows += 1
+            if one_short > 0 and len(scores) == banked and len(set(scores)) == 1:
+                one_short_unanimous += 1
+            else:
+                one_short_split += 1
+        else:
+            at_or_above_quorum += 1
+
+        all_expired_seals += max(0, q - banked)
+
+    matrix_list = [
+        {"panel": p, "grades_banked": b, "count": c}
+        for (p, b), c in sorted(matrix_counts.items())
+    ]
+    matrix_by_key = {f"({p},{b})": c for (p, b), c in sorted(matrix_counts.items())}
+
+    p0_transition = None
+    if has_curr_pending:
+        p0_prev_total = 0
+        p0_to_settled = 0
+        p0_to_settled_by_outcome = {"passed": 0, "failed": 0, "expired": 0}
+        p0_persisted_p0 = 0
+        p0_to_panel_gt0 = 0
+        p0_missing_from_curr = 0
+        grades_unchanged = 0
+        grades_increased = 0
+        grades_decreased = 0
+        stalled_by_banked = _empty_grade_buckets(q)
+
+        for tid, pr in prev_pending.items():
+            if _panel_len(pr) != 0:
+                continue
+            p0_prev_total += 1
+            if tid in settled_outcomes:
+                p0_to_settled += 1
+                oc = settled_outcomes[tid]
+                p0_to_settled_by_outcome[oc] = p0_to_settled_by_outcome.get(oc, 0) + 1
+            elif tid in curr_pending:
+                cr = curr_pending[tid]
+                cpanel = _panel_len(cr)
+                if cpanel == 0:
+                    p0_persisted_p0 += 1
+                else:
+                    p0_to_panel_gt0 += 1
+                pb = len(pr.get("grades") or []) if isinstance(pr.get("grades"), list) else 0
+                cb = len(cr.get("grades") or []) if isinstance(cr.get("grades"), list) else 0
+                if cb == pb:
+                    grades_unchanged += 1
+                    _bump_grade_bucket(stalled_by_banked, pb, q)
+                elif cb > pb:
+                    grades_increased += 1
+                else:
+                    grades_decreased += 1
+            else:
+                p0_missing_from_curr += 1
+
+        p0_transition = {
+            "p0_prev_total": p0_prev_total,
+            "p0_to_settled": p0_to_settled,
+            "p0_to_settled_by_outcome": p0_to_settled_by_outcome,
+            "p0_persisted_p0": p0_persisted_p0,
+            "p0_to_panel_gt0": p0_to_panel_gt0,
+            "p0_missing_from_curr": p0_missing_from_curr,
+            "persisted_grades_unchanged": grades_unchanged,
+            "persisted_grades_increased": grades_increased,
+            "persisted_grades_decreased": grades_decreased,
+            "banked_grades_monotonic_ok": (grades_decreased == 0),
+            "stalled_by_banked": stalled_by_banked,
+        }
+
+    return {
+        "ok": True,
+        "read_only": True,
+        "version": EXPIRY_AUDIT_VERSION,
+        "kit_version": KIT_VERSION,
+        "close": curr_n,
+        "prev_close": prev_n,
+        "quorum": q,
+        "ttl": int(ttl),
+        "join": {
+            "settled_total": settled_total,
+            "passed_total": passed_total,
+            "failed_total": failed_total,
+            "expired_total": expired_total,
+            "joined_from_prev_pending": joined_from_prev,
+            "missing_from_prev_pending": missing_from_prev,
+            "expired_joined_from_prev_pending": expired_joined,
+            "expired_missing_from_prev_pending": expired_missing,
+            "expired_empty_jury": expired_empty_jury,
+            "expired_with_jury": expired_with_jury,
+            "empty_jury_invariant_ok": (expired_with_jury == 0),
+        },
+        "expired": {
+            "total": expired_total,
+            "joined": expired_joined,
+            "panel_eq_0": p0_expired,
+            "panel_gt_0": pgt0_expired,
+            "panel_eq_0_share": (round(p0_expired / expired_joined, 4) if expired_joined else None),
+            "matrix": matrix_list,
+            "matrix_by_key": matrix_by_key,
+            "banked_histogram": banked_hist,
+            "by_kind": by_kind,
+            "three_bucket": {
+                "sub_one_short": sub_one_short,
+                "one_short_unanimous": one_short_unanimous,
+                "one_short_split": one_short_split,
+                "at_or_above_quorum": at_or_above_quorum,
+                "missing_from_prev_pending": expired_missing,
+            },
+            "rescue_cost": {
+                "p0_one_short_rows": p0_one_short_rows,
+                "p0_one_short_seals": p0_one_short_rows,
+                "all_one_short_rows": all_one_short_rows,
+                "all_one_short_seals": all_one_short_rows,
+                "all_expired_seals": all_expired_seals,
+            },
+        },
+        "p0_transition": p0_transition,
+        "schema_note": (
+            "basis.pending logs sealed grades[] only (no dealt[]/assigned[] list); "
+            "panel=0 expired rows cannot distinguish dealt-and-unsealed from never-dealt "
+            "without a server-side dealt[] field."
+        ),
+    }
+
+
+def expiry_audit_line(r: dict) -> str:
+    """One compact status line from expiry_audit_report (no address, no key)."""
+    if not r.get("ok"):
+        return "expiry-audit: unavailable (" + str(r.get("error")) + ")"
+    j = r["join"]
+    ex = r["expired"]
+    tb = ex["three_bucket"]
+    rc = ex["rescue_cost"]
+    p0_pct = f"{ex['panel_eq_0_share'] * 100:.1f}%" if ex["panel_eq_0_share"] is not None else "n/a"
+    ej = "ok" if j["empty_jury_invariant_ok"] else f"FAIL({j['expired_with_jury']})"
+    q1 = max(0, int(r["quorum"]) - 1)
+    return (
+        f"expiry-audit E{r['close']} (<-E{r['prev_close']}): "
+        f"settled={j['settled_total']} join={j['joined_from_prev_pending']}/{j['settled_total']}"
+        f"(miss={j['missing_from_prev_pending']}) "
+        f"expired={ex['total']} p0={ex['panel_eq_0']}({p0_pct}) "
+        f"3b=sub{q1}:{tb['sub_one_short']}/{q1}unam:{tb['one_short_unanimous']}/{q1}split:{tb['one_short_split']} "
+        f"rescue(0,{q1})={rc['p0_one_short_seals']} rescue(all)={rc['all_expired_seals']} "
+        f"empty_jury={ej}"
+    )
+
+
+def print_expiry_audit(r: dict) -> None:
+    """Human-readable post-close expiry forensics report (no address, no key)."""
+    if not r.get("ok"):
+        print("expiry-audit:", r.get("error"))
+        return
+    j = r["join"]
+    ex = r["expired"]
+    tb = ex["three_bucket"]
+    rc = ex["rescue_cost"]
+    q = int(r["quorum"])
+    q1 = max(0, q - 1)
+    print(f"expiry-audit E{r['close']} (joined from E{r['prev_close']} basis.pending)  quorum={q}  ttl={r['ttl']}  version={r['version']}")
+    print(
+        f"  join: settled={j['settled_total']} (pass={j['passed_total']} fail={j['failed_total']} expired={j['expired_total']})  "
+        f"matched={j['joined_from_prev_pending']}/{j['settled_total']}  "
+        f"missing_from_prev_pending={j['missing_from_prev_pending']} (expired_missing={j['expired_missing_from_prev_pending']})"
+    )
+    ej = "OK (all expired rows have jury=[])" if j["empty_jury_invariant_ok"] else f"VIOLATION ({j['expired_with_jury']} expired rows have non-empty jury)"
+    print(f"  empty-jury invariant: {ej}")
+    if ex["joined"] == 0:
+        print("  expired matrix: none")
+    else:
+        p0_pct = f"{ex['panel_eq_0_share'] * 100:.1f}%" if ex["panel_eq_0_share"] is not None else "n/a"
+        print(f"  pre-expiry panel: panel=0 {ex['panel_eq_0']}/{ex['joined']} ({p0_pct})  panel>0 {ex['panel_gt_0']}/{ex['joined']}")
+        mat_str = "  ".join(f"({m['panel']},{m['grades_banked']})={m['count']}" for m in ex["matrix"])
+        print(f"  (panel, grades_banked) matrix: {mat_str}")
+        hist_str = " ".join(f"{k}g={v}" for k, v in ex["banked_histogram"].items())
+        print(f"  banked-grade histogram: {hist_str}")
+        print(
+            f"  3-bucket decomposition: sub-{q1}-grade={tb['sub_one_short']}  "
+            f"{q1}-grade-unanimous={tb['one_short_unanimous']}  "
+            f"{q1}-grade-split={tb['one_short_split']}"
+            + (f"  >={q}-grade={tb['at_or_above_quorum']}" if tb["at_or_above_quorum"] else "")
+            + (f"  missing={tb['missing_from_prev_pending']}" if tb["missing_from_prev_pending"] else "")
+        )
+        print(
+            f"  rescue_cost: (0,{q1})={rc['p0_one_short_seals']} seals ({rc['p0_one_short_rows']} rows)  "
+            f"all {q1}-grade={rc['all_one_short_seals']} seals ({rc['all_one_short_rows']} rows)  "
+            f"all expired={rc['all_expired_seals']} seals"
+        )
+        if ex["by_kind"]:
+            k_str = " ".join(f"{k}={v}" for k, v in sorted(ex["by_kind"].items()))
+            print(f"  expired by kind: {k_str}")
+    p0t = r.get("p0_transition")
+    if isinstance(p0t, dict):
+        oc = p0t["p0_to_settled_by_outcome"]
+        mono = "ok" if p0t["banked_grades_monotonic_ok"] else f"DECREASED({p0t['persisted_grades_decreased']})"
+        stalled_str = " ".join(f"{k}g={v}" for k, v in p0t["stalled_by_banked"].items())
+        print(
+            f"  E{r['prev_close']}->E{r['close']} panel=0 transition (n={p0t['p0_prev_total']}): "
+            f"settled={p0t['p0_to_settled']} (pass={oc['passed']} fail={oc['failed']} exp={oc['expired']})  "
+            f"persisted_p0={p0t['p0_persisted_p0']}  p0->panel>0={p0t['p0_to_panel_gt0']}"
+            + (f"  missing={p0t['p0_missing_from_curr']}" if p0t["p0_missing_from_curr"] else "")
+        )
+        print(
+            f"  persisted panel=0 grades: unchanged={p0t['persisted_grades_unchanged']} ({stalled_str})  "
+            f"increased={p0t['persisted_grades_increased']}  decreased={p0t['persisted_grades_decreased']}  monotonic={mono}"
+        )
+    print(f"  note: {r['schema_note']}")
+
+
+def cmd_expiry_audit(args: argparse.Namespace) -> None:
+    """Keyless, read-only post-close expiry forensics (E<N-1> basis.pending -> E<N> basis.settled). Never writes or sends a key."""
+    quorum = args.quorum
+    ttl = args.ttl
+    offline = bool(args.file or (args.prev_file and args.curr_file))
+    if quorum is None or ttl is None:
+        params = {}
+        if not offline:
+            try:
+                params = api_call("GET", "/api/params", need_key=False, timeout=30, retries=1)
+            except Exception:
+                params = {}
+        if quorum is None:
+            quorum = int(params.get("grade_quorum", 4) or 4) if isinstance(params, dict) else 4
+        if ttl is None:
+            ttl = int(params.get("pending_ttl_epochs", 16) or 16) if isinstance(params, dict) else 16
+    if args.prev_file or args.curr_file:
+        if not (args.prev_file and args.curr_file):
+            print(json.dumps({"ok": False, "error": "pass both --prev-file and --curr-file together"}, indent=2))
+            sys.exit(2)
+        prev_obj = json.loads(pathlib.Path(args.prev_file).expanduser().read_text(encoding="utf-8"))
+        curr_obj = json.loads(pathlib.Path(args.curr_file).expanduser().read_text(encoding="utf-8"))
+        epochs_res = {"prev": prev_obj, "curr": curr_obj}
+    elif args.file:
+        epochs_res = json.loads(pathlib.Path(args.file).expanduser().read_text(encoding="utf-8"))
+    else:
+        closes = max(2, int(args.closes or 2))
+        epochs_res = read_epochs(timeout=args.timeout, retries=2, last=closes)
+    res = expiry_audit_report(epochs_res, close=args.close, quorum=int(quorum), ttl=int(ttl))
+    if not res.get("ok"):
+        print(json.dumps(res, indent=2))
+        sys.exit(2)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif args.line:
+        print(expiry_audit_line(res))
+    else:
+        print_expiry_audit(res)
+
 
 # ---------------------------------------------------------------------------
 # seal-weight: your seal_load per close, the dealing weight it implies, and a backlog / fresh split from the local pull log
@@ -14932,6 +15323,17 @@ def main() -> None:
     p_er.add_argument("--line", action="store_true", help="One-line summary")
     p_er.add_argument("--quality-risk", action="store_true", help="Highlight rows whose banked scores sit below passing threshold (mean < 2.0 or any score <= 1) alongside capacity risk (SUGGESTIONS #247)")
     p_er.add_argument("--timeout", type=int, default=90, help="Timeout for the large /api/epochs read (default 90s)")
+    p_ea = sub.add_parser("expiry-audit", help="Keyless, read-only post-close expiry forensics: joins E<N-1> basis.pending onto E<N> basis.settled to recover the pre-expiry (panel, grades_banked) matrix, 3-bucket expiry decomposition, rescue_cost, join-integrity counters, and panel=0 persistence/monotonicity (SUGGESTIONS #249)")
+    p_ea.add_argument("--close", type=int, default=None, help="Close E<N> to audit against E<N-1> (default: newest with basis.settled)")
+    p_ea.add_argument("--quorum", type=int, default=None, help="Override grade_quorum (default: from /api/params, fallback 4)")
+    p_ea.add_argument("--ttl", type=int, default=None, help="Override pending_ttl_epochs (default: from /api/params, fallback 16)")
+    p_ea.add_argument("--closes", type=int, default=2, help="How many newest close bodies to fetch (default 2; raise for an older --close)")
+    p_ea.add_argument("--file", default="", help="Offline JSON file containing /api/epochs response, list of closes, or {prev, curr}")
+    p_ea.add_argument("--prev-file", default="", help="Offline JSON file for prior close E<N-1> (pair with --curr-file)")
+    p_ea.add_argument("--curr-file", default="", help="Offline JSON file for target close E<N> (pair with --prev-file)")
+    p_ea.add_argument("--json", action="store_true", help="JSON output")
+    p_ea.add_argument("--line", action="store_true", help="One-line summary")
+    p_ea.add_argument("--timeout", type=int, default=90, help="Timeout for the large /api/epochs read (default 90s)")
     p_swt = sub.add_parser("seal-weight", help="Keyless, read-only: your basis.seal_load per close, the dealing weight it implies (operator formula max(1, floor(1000/(1+seals)))), 21+ <-> thin flip flags, and a backlog/fresh split of dealt seats from your own close-pull log (SUGGESTIONS #220)")
     p_swt.add_argument("--address", default="", help="Address to read (default POA_ADDRESS or ~/.poa/address); never printed")
     p_swt.add_argument("--closes", type=int, default=8, help="How many newest close records to show (default 8; each is ~13 MB)")
@@ -15493,6 +15895,8 @@ def main() -> None:
             cmd_payday(args)
         elif args.command == "expiry-radar":
             cmd_expiry_radar(args)
+        elif args.command == "expiry-audit":
+            cmd_expiry_audit(args)
         elif args.command == "seal-weight":
             cmd_seal_weight(args)
         elif args.command == "intake-recount":
