@@ -42,7 +42,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.50"
+KIT_VERSION = "1.9.51"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 
 # Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
@@ -4718,7 +4718,190 @@ def cmd_seat_lapse(args: argparse.Namespace) -> None:
 # payday: which of your pending answers can put you in challenge_eligible at the next close
 # (SUGGESTIONS #218, payday forecast; keyless, read-only)
 # ---------------------------------------------------------------------------
-PAYDAY_METRIC_VERSION = "pd-1"
+PAYDAY_METRIC_VERSION = "pd-2"
+
+
+def _gini(values: list) -> float | None:
+    """Exact Gini coefficient over positive numeric values (0.0 = equal, None if empty)."""
+    xs = sorted(float(v) for v in values if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0)
+    n = len(xs)
+    total = sum(xs)
+    if n == 0 or total <= 0:
+        return None
+    if n == 1:
+        return 0.0
+    num = sum((2 * (i + 1) - n - 1) * x for i, x in enumerate(xs))
+    return round(num / (n * total), 4)
+
+
+def _top_decile_share(values: list) -> float | None:
+    """Share of total held by the top 10% (at least 1) of positive values."""
+    xs = sorted((float(v) for v in values if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0), reverse=True)
+    total = sum(xs)
+    if not xs or total <= 0:
+        return None
+    k = max(1, math.ceil(0.10 * len(xs)))
+    return round(sum(xs[:k]) / total, 4)
+
+
+def _opt_int(val) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    return None
+
+
+def _opt_float(val) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return round(float(val), 4)
+    return None
+
+
+def close_grade_universes(epoch_rec: dict, close_report: dict | None = None) -> dict:
+    """Pure function: put all three close grade-count universes side by side (SUGGESTIONS #243)
+    without mixing denominators and without ever printing or returning any address:
+      1. panels (asg-index from /api/close-report): panels.grades_cast, concentration.distinct_graders, seats_served
+      2. seats (close seat ledger): seats.sealed, seats.dealt, seats.expired_unsealed
+      3. seal_load (per-address seal counts): sum, distinct active graders, top_decile_share, gini
+    """
+    ep = _opt_int(epoch_rec.get("epoch")) if isinstance(epoch_rec, dict) else None
+    b = epoch_rec.get("basis") if isinstance(epoch_rec, dict) and isinstance(epoch_rec.get("basis"), dict) else {}
+    cr = close_report if isinstance(close_report, dict) else None
+    mismatch = False
+    if cr is not None and ep is not None:
+        cr_ep = cr.get("close_epoch")
+        if isinstance(cr_ep, int) and not isinstance(cr_ep, bool) and cr_ep != ep:
+            cr = None
+            mismatch = True
+
+    cr_panels = cr.get("panels") if cr and isinstance(cr.get("panels"), dict) else {}
+    cr_conc = cr.get("concentration") if cr and isinstance(cr.get("concentration"), dict) else {}
+    panels = {
+        "grades_cast": _opt_int(cr_panels.get("grades_cast")),
+        "rows_reaching_quorum": _opt_int(cr_panels.get("rows_reaching_quorum")),
+        "distinct_graders": _opt_int(cr_conc.get("distinct_graders")),
+        "seats_served": _opt_int(cr_conc.get("seats_served")),
+        "n_eff": _opt_float(cr_conc.get("n_eff_inverse_herfindahl")),
+        "top_grader_share": _opt_float(cr_conc.get("top_grader_share")),
+        "source": "close-report" if cr_panels else "absent",
+    }
+
+    if cr and isinstance(cr.get("seats"), dict):
+        s_src, s_obj = "close-report", cr["seats"]
+    elif isinstance(b.get("seats"), dict):
+        s_src, s_obj = "basis", b["seats"]
+    else:
+        s_src, s_obj = "absent", {}
+    seats = {
+        "sealed": _opt_int(s_obj.get("sealed")),
+        "dealt": _opt_int(s_obj.get("dealt")),
+        "expired_unsealed": _opt_int(s_obj.get("expired_unsealed")),
+        "source": s_src,
+    }
+
+    if isinstance(b.get("seal_load"), dict):
+        sl_src, sl_obj = "basis", b["seal_load"]
+    elif cr and isinstance(cr.get("seal_load"), dict):
+        sl_src, sl_obj = "close-report", cr["seal_load"]
+    else:
+        sl_src, sl_obj = "absent", {}
+    sl_vals = [int(v) for v in sl_obj.values() if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0]
+    if sl_vals:
+        seal_load = {
+            "sum": sum(sl_vals),
+            "distinct": len(sl_vals),
+            "max_load": max(sl_vals),
+            "median_load": round(float(statistics.median(sl_vals)), 2),
+            "top_decile_share": _top_decile_share(sl_vals),
+            "gini": _gini(sl_vals),
+            "source": sl_src,
+        }
+    else:
+        seal_load = {
+            "sum": 0 if sl_src != "absent" else None,
+            "distinct": 0 if sl_src != "absent" else None,
+            "max_load": None,
+            "median_load": None,
+            "top_decile_share": None,
+            "gini": None,
+            "source": sl_src,
+        }
+
+    gc = panels["grades_cast"]
+    ss = seats["sealed"]
+    sls = seal_load["sum"]
+    ratios = {
+        "grades_cast_to_seats_sealed": round(gc / ss, 2) if (gc is not None and ss and ss > 0) else None,
+        "seats_sealed_to_seal_load": round(ss / sls, 4) if (ss is not None and sls and sls > 0) else None,
+    }
+    has_any = any(x is not None for x in (gc, ss, sls))
+    return {
+        "epoch": ep,
+        "has_any": has_any,
+        "close_report_mismatch": mismatch,
+        "panels": panels,
+        "seats": seats,
+        "seal_load": seal_load,
+        "ratios": ratios,
+        "note": ("Three distinct grade-count universes — do not mix denominators: "
+                 "panels.grades_cast/distinct_graders (asg-index from /api/close-report), "
+                 "seats.sealed (close seat ledger), and seal_load sum/distinct (per-address map)."),
+    }
+
+
+def format_grade_universes(u: dict) -> list:
+    """Format side-by-side grade-count universe lines for human close summaries (no addresses)."""
+    if not isinstance(u, dict) or not u.get("has_any"):
+        return []
+    p, s, sl, rt = u.get("panels") or {}, u.get("seats") or {}, u.get("seal_load") or {}, u.get("ratios") or {}
+    ep = f"E{u['epoch']}" if u.get("epoch") is not None else "close"
+    lines = [f"  grade-count universes ({ep} - do not mix denominators):"]
+    if p.get("grades_cast") is not None:
+        parts = [f"grades_cast {p['grades_cast']}"]
+        if p.get("distinct_graders") is not None:
+            parts.append(f"distinct_graders {p['distinct_graders']}")
+        if p.get("seats_served") is not None:
+            parts.append(f"seats_served {p['seats_served']}")
+        if p.get("n_eff") is not None:
+            parts.append(f"n_eff {p['n_eff']:.1f}")
+        lines.append("    panels (asg-index): " + " | ".join(parts))
+    else:
+        lines.append("    panels (asg-index): unavailable (/api/close-report not loaded)")
+    if s.get("sealed") is not None:
+        parts = [f"sealed {s['sealed']}"]
+        if s.get("dealt") is not None:
+            parts.append(f"dealt {s['dealt']}")
+        if s.get("expired_unsealed") is not None:
+            parts.append(f"expired_unsealed {s['expired_unsealed']}")
+        lines.append("    seats (close):      " + " | ".join(parts))
+    else:
+        lines.append("    seats (close):      unavailable")
+    if sl.get("sum") is not None:
+        parts = [f"sum {sl['sum']} across {sl['distinct']} graders"]
+        if sl.get("top_decile_share") is not None:
+            parts.append(f"top-10% share {sl['top_decile_share'] * 100:.1f}%")
+        if sl.get("gini") is not None:
+            parts.append(f"gini {sl['gini']:.3f}")
+        lines.append("    seal_load (addrs):  " + " | ".join(parts))
+    else:
+        lines.append("    seal_load (addrs):  unavailable")
+    rparts = []
+    if rt.get("grades_cast_to_seats_sealed") is not None:
+        rparts.append(f"grades_cast/seats.sealed {rt['grades_cast_to_seats_sealed']:.2f}x")
+    if rt.get("seats_sealed_to_seal_load") is not None:
+        rparts.append(f"seats.sealed/seal_load {rt['seats_sealed_to_seal_load']:.4f}x")
+    if rparts:
+        lines.append("    ratios:             " + " | ".join(rparts))
+    return lines
+
+
+def _fetch_close_report_keyless(epoch: int | None = None, timeout: int = 20) -> dict | None:
+    """Keyless read of GET /api/close-report (optionally ?epoch=N); returns None on any error."""
+    path = f"/api/close-report?epoch={int(epoch)}" if epoch is not None else "/api/close-report"
+    try:
+        res = api_call("GET", path, need_key=False, timeout=min(max(5, int(timeout)), 30), retries=1)
+        return res if isinstance(res, dict) else None
+    except Exception:
+        return None
 
 
 def _own_key(pending: dict, cand: str):
@@ -4732,7 +4915,7 @@ def _own_key(pending: dict, cand: str):
 
 
 def payday_report(epochs_res, address: str = "", own_txids=(), quorum: int = 4, ttl: int = 16, cap: int = 0,
-                  last: int = 4, own_known: bool = True) -> dict:
+                  last: int = 4, own_known: bool = True, close_report: dict | None = None) -> dict:
     """Pure function over a GET /api/epochs response (no network, no key). Reads the newest close record's
     basis.pending: the book by grades held, and our own rows (from `own_txids`, full txids or hex prefixes)
     with grades held, the close at which each expires (since + ttl), and a next-close state. Then, for the
@@ -4811,6 +4994,7 @@ def payday_report(epochs_res, address: str = "", own_txids=(), quorum: int = 4, 
         n = int(e["epoch"])
         eb = e.get("basis") if isinstance(e.get("basis"), dict) else {}
         elig = eb.get("challenge_eligible") if isinstance(eb.get("challenge_eligible"), list) else None
+        atts = eb.get("attestations") if isinstance(eb.get("attestations"), (dict, list)) else None
         rewards = e.get("rewards") if isinstance(e.get("rewards"), dict) else {}
         settled = [s for s in (eb.get("settled") or []) if isinstance(s, dict)]
         passed = [s for s in settled if s.get("passed") and (s.get("from") == me and me or mine(s.get("answer")))]
@@ -4818,15 +5002,40 @@ def payday_report(epochs_res, address: str = "", own_txids=(), quorum: int = 4, 
                      and (s.get("from") == me and me or mine(s.get("answer"))))
         expired = sum(1 for s in settled if s.get("expired") is True and (s.get("from") == me and me or mine(s.get("answer"))))
         in_elig = (me in elig) if (elig is not None and me) else None
-        row = {"close": n, "in_challenge_eligible": in_elig, "reward": f"{_f(rewards.get(me)):.6f}" if me else None,
+        attested = (me in atts) if (atts is not None and me) else None
+        passed_settled = bool(passed)
+        if in_elig is True and passed_settled:
+            payout_band = "high"
+            payout_band_why = ("settled passing answer -> high band"
+                               + (" (no attestation row; settlement is the gate)" if attested is False else ""))
+        elif in_elig is True:
+            payout_band = "residual"
+            payout_band_why = "in challenge_eligible without own settled passing row at this close (residual)"
+        elif in_elig is False:
+            payout_band = "low"
+            payout_band_why = "no settled passing answer -> low band (normal; not an attestation miss)"
+        else:
+            payout_band = "unknown"
+            payout_band_why = "address not configured or challenge_eligible absent"
+        passed_all = [s for s in settled if s.get("passed")]
+        passed_from = {s.get("from") for s in passed_all if s.get("from")}
+        net_ce = len(elig) if elig is not None else None
+        net_pa = len(passed_from) if passed_from else (0 if (elig is not None and not passed_all) else None)
+        ce_resid = (net_ce - net_pa) if (net_ce is not None and net_pa is not None) else None
+        row = {"close": n, "in_challenge_eligible": in_elig, "passed_settled": passed_settled,
+               "attested": attested, "payout_band": payout_band, "payout_band_why": payout_band_why,
+               "reward": f"{_f(rewards.get(me)):.6f}" if me else None,
                "passed_rows": [norm_txid(s.get("answer"))[:12] for s in passed],
-               "failed_rows": failed, "expired_rows": expired, "flags": []}
+               "failed_rows": failed, "expired_rows": expired,
+               "network_challenge_eligible": net_ce, "network_passed_authors": net_pa,
+               "ce_minus_passed_authors": ce_resid, "flags": []}
         if in_elig and not passed:
             row["flags"].append("eligible_without_passed_row")  # the rule is almost, not exactly, equality
         if passed and in_elig is False:
             row["flags"].append("passed_not_eligible")
         hist.append(row)
     last_in = next((h["close"] for h in reversed(hist) if h["in_challenge_eligible"]), None)
+    universes = close_grade_universes(eps[idx], close_report)
     return {
         "ok": True, "read_only": True, "metric_version": PAYDAY_METRIC_VERSION, "close": close_n,
         "grade_quorum": quorum, "pending_ttl_epochs": ttl, "settle_cap_per_close": (cap if cap > 0 else None),
@@ -4835,6 +5044,7 @@ def payday_report(epochs_res, address: str = "", own_txids=(), quorum: int = 4, 
         "book_by_grades": {k: book[k] for k in sorted(book, key=int)},
         "own_pending": len(rows), "own_rows": rows, "history": hist,
         "last_eligible_in_window": last_in,
+        "grade_universes": universes,
         "notes": ("Keyless: public /api/epochs close records and /api/params; own txids from the keyless explorer address view "
                   "and the local handoff log. Grades held are those in the newest close's pending snapshot, so seals added "
                   "since are not counted. A row needs its quorum of seals and a passing jury to put you in challenge_eligible; "
@@ -4871,14 +5081,20 @@ def print_payday(r: dict) -> None:
             nxt = ("due (TTL)" if x["due_next_close"] else "can settle" if x["can_settle_next_close"] else "needs seals")
             print(f"    {x['txid']:<17} E{x['since']!s:<4} {x['grades']:>5}/{q} {x['state']:<20} E{x['expires_after_close']!s:<6} "
                   f"{x['closes_left']!s:>4}  {nxt}")
-    print("  last closes (in challenge_eligible, reward, passed row):")
+    print("  last closes (challenge_eligible, payout band, attested, reward, passed row):")
     for h in r["history"]:
         el = {True: "in", False: "out", None: "?"}[h["in_challenge_eligible"]]
-        print(f"    E{h['close']}  {el:<3} reward {h['reward'] if h['reward'] is not None else '-':<12} "
+        band = h.get("payout_band") or "?"
+        att = {True: "yes", False: "no", None: "?"}[h.get("attested")]
+        resid = h.get("ce_minus_passed_authors")
+        print(f"    E{h['close']}  {el:<3} band {band:<8} att {att:<3} reward {h['reward'] if h['reward'] is not None else '-':<12} "
               f"passed {','.join(h['passed_rows']) or '-'}"
               + (f"  failed {h['failed_rows']}" if h["failed_rows"] else "")
               + (f"  expired {h['expired_rows']}" if h["expired_rows"] else "")
+              + (f"  (CE-passed={resid:+d})" if resid else "")
               + (f"  [{','.join(h['flags'])}]" if h["flags"] else ""))
+    for uline in format_grade_universes(r.get("grade_universes") or {}):
+        print(uline)
 
 
 def cmd_payday(args: argparse.Namespace) -> None:
@@ -4895,8 +5111,14 @@ def cmd_payday(args: argparse.Namespace) -> None:
     closes = max(1, int(args.closes or 4))
     epochs_res = read_epochs(timeout=args.timeout, retries=2, last=closes)
     cands = own_answer_candidates(me, pathlib.Path(args.log).expanduser() if args.log else None) if me or args.log else {}
+    cr = None
+    if getattr(args, "universes", False):
+        _eps = _epoch_list(epochs_res)
+        _with_p = [e for e in _eps if isinstance(e.get("basis"), dict) and isinstance(e["basis"].get("pending"), dict)]
+        if _with_p:
+            cr = _fetch_close_report_keyless(int(_with_p[-1]["epoch"]), timeout=args.timeout)
     res = payday_report(epochs_res, address=me, own_txids=list(cands), quorum=quorum, ttl=ttl, cap=cap, last=closes,
-                        own_known=bool(cands))
+                        own_known=bool(cands), close_report=cr)
     if not res.get("ok"):
         print(json.dumps(res, indent=2))
         sys.exit(2)
@@ -6369,7 +6591,7 @@ def close_network_labels(eps: list, idx: int) -> dict:
             "network_wide": bool(empty or missing)}
 
 
-def close_health(epochs_res, k: int = 5, epoch: int = None, address: str = "") -> dict:
+def close_health(epochs_res, k: int = 5, epoch: int = None, address: str = "", close_report: dict | None = None) -> dict:
     """Summarize one close record from GET /api/epochs. Pure function: no network."""
     eps = _epoch_list(epochs_res)
     if not eps:
@@ -6414,6 +6636,12 @@ def close_health(epochs_res, k: int = 5, epoch: int = None, address: str = "") -
     else:
         verdict = "thin" if flags else "healthy"
 
+    settled_list = [s for s in (b.get("settled") or []) if isinstance(s, dict)]
+    passed_all = [s for s in settled_list if s.get("passed")]
+    passed_from = {s.get("from") for s in passed_all if s.get("from")}
+    passed_authors = len(passed_from) if passed_from else (0 if not passed_all else None)
+    ce_minus_passed = (len(eligible) - passed_authors) if passed_authors is not None else None
+    universes = close_grade_universes(e, close_report)
     res = {
         "ok": True,
         "read_only": True,
@@ -6425,6 +6653,8 @@ def close_health(epochs_res, k: int = 5, epoch: int = None, address: str = "") -
         "distinct_attesters": attesters,
         "k": k,
         "challenge_eligible": len(eligible),
+        "passed_authors": passed_authors,
+        "ce_minus_passed_authors": ce_minus_passed,
         "median_eligible_earlier_closes": median_prev,
         "settled": len(b.get("settled") or []),
         "pending": len(b.get("pending") or {}),
@@ -6439,6 +6669,7 @@ def close_health(epochs_res, k: int = 5, epoch: int = None, address: str = "") -
         "burned_share": round(burned / pool, 4) if pool else None,
         "missing_basis_keys": net["missing_basis_keys"],
         "network_wide": net["network_wide"],
+        "grade_universes": universes,
         "note": ("Public read of GET /api/epochs only. halted-like = fewer distinct attesters than K; "
                  "network-empty = nobody was paid (rewards, weights and challenges empty), so not being paid is network-wide, not your miss; "
                  "basis_keys_missing = basis keys the previous close had are gone (schema change); "
@@ -6473,6 +6704,8 @@ def print_close_health(r: dict) -> None:
         print("  NETWORK-WIDE: nobody was paid at this close; an unpaid answer here is not a personal miss, don't retune or retry for it")
     if r.get("missing_basis_keys"):
         print(f"  basis keys missing vs previous close: {', '.join(r['missing_basis_keys'])}")
+    for uline in format_grade_universes(r.get("grade_universes") or {}):
+        print(uline)
     y = r.get("you")
     if y:
         print(f"  you: eligible {y['challenge_eligible']} | attested {y['attested']} | reward {y['reward']} | "
@@ -6492,7 +6725,13 @@ def cmd_close_health(args: argparse.Namespace) -> None:
         print(json.dumps({"ok": False, "error": redact(str(ex))}) if args.json else f"close-health: could not read /api/epochs: {redact(str(ex))}")
         sys.exit(2)
     me = "" if args.no_address else (args.address or local_address())
-    r = close_health(epochs_res, k=k, epoch=args.epoch, address=me)
+    cr = None
+    if getattr(args, "universes", False):
+        _eps = _epoch_list(epochs_res)
+        target_ep = args.epoch if args.epoch is not None else (int(_eps[-1]["epoch"]) if _eps else None)
+        if target_ep is not None:
+            cr = _fetch_close_report_keyless(target_ep, timeout=args.timeout)
+    r = close_health(epochs_res, k=k, epoch=args.epoch, address=me, close_report=cr)
     if args.json:
         print(json.dumps(r, indent=2))
     else:
@@ -15310,6 +15549,7 @@ def main() -> None:
     p_pd.add_argument("--line", action="store_true", help="One status line for the hourly report")
     p_pd.add_argument("--timeout", type=int, default=90, help="Timeout for the large /api/epochs read (default 90s)")
     p_pd.add_argument("--radar", action="store_true", help="Also include the forward 4-close expiry radar over basis.pending (SUGGESTIONS #245)")
+    p_pd.add_argument("--no-universes", dest="universes", action="store_false", default=True, help="Skip the extra keyless /api/close-report fetch for side-by-side grade-count universes (SUGGESTIONS #243)")
     p_er = sub.add_parser("expiry-radar", help="Keyless, read-only forward expiry radar over basis.pending: next-4-closes deadline-cohort counts by grades_banked and panel>0 vs panel=0, min_seats_to_quorum, and caller-row flags (SUGGESTIONS #245)")
     p_er.add_argument("--close", type=int, default=None, help="Close to inspect (default: newest with basis.pending)")
     p_er.add_argument("--horizon", type=int, default=4, help="Number of upcoming deadline closes to show (default 4, max 32)")
@@ -15371,6 +15611,7 @@ def main() -> None:
     p_ch.add_argument("--k", type=int, default=None, help="Attester threshold (default: K from /api/status, else 5)")
     p_ch.add_argument("--json", action="store_true", help="JSON output")
     p_ch.add_argument("--timeout", type=int, default=90, help="Timeout for the large /api/epochs read (default 90s)")
+    p_ch.add_argument("--no-universes", dest="universes", action="store_false", default=True, help="Skip the extra keyless /api/close-report fetch for side-by-side grade-count universes (SUGGESTIONS #243)")
 
     p_cc = sub.add_parser("close-check", help="Keyless: per close, was our answer graded, did it pass, were we paid (payout per close; never a balance or address). --tri-cap: pending grade-depth / tri-capped void readout. --states: three-state settlement report (SUGGESTIONS #143). Each close is labelled answer_pay or grading_only and pending rows read as grades n/quorum + age (SUGGESTIONS #199)")
     p_cc.add_argument("--last", type=int, default=4, help="How many recent closes to check (default 4)")

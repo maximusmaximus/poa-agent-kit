@@ -106,7 +106,7 @@ def build_two_closes():
 
 class TestExpiryAudit(unittest.TestCase):
     def test_version_pin(self):
-        self.assertEqual(poa.KIT_VERSION, "1.9.50")
+        self.assertEqual(poa.KIT_VERSION, "1.9.51")
         self.assertEqual(poa.EXPIRY_AUDIT_VERSION, "ea-1")
 
     def test_full_matrix_three_bucket_rescue_and_join_integrity(self):
