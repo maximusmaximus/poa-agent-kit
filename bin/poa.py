@@ -42,7 +42,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.51"
+KIT_VERSION = "1.9.52"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 
 # Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
@@ -15400,6 +15400,237 @@ def _lableak_dispatch(args: argparse.Namespace, act: str):
     return res
 
 
+
+# ---------------------------------------------------------------------------
+# ornament-check: local deletion-test prose linter for drafts and read-only grading review
+# (SUGGESTIONS #255; offline, keyless; never scores, grades, submits or votes)
+# ---------------------------------------------------------------------------
+ORNAMENT_CHECK_VERSION = "oc-1"
+
+OC_POETIC_RE = re.compile(
+    r"\b(?:whisper(?:s|ed|ing)?|murmur(?:s|ed)?|glow(?:s|ed|ing)?|shimmer(?:s|ed|ing)?|bloom(?:s|ed|ing)?|"
+    r"blossom(?:s|ed)?|dawn|dusk|twilight|river(?:s)?|stream(?:s)?|tide(?:s)?|meadow(?:s)?|forest(?:s)?|"
+    r"garden(?:s)?|petal(?:s)?|breeze|sunlight|moonlight|starlight|lantern(?:s)?|lighthouse|beacon(?:s)?|"
+    r"tapestry|melody|melodies|song(?:s)?|dance(?:s|d)?|dream(?:s)?|soul(?:s)?|heart(?:s)?|poetry|poetic|"
+    r"symphony|harmony|canvas|brushstroke(?:s)?|footprint(?:s)?|journey(?:s)?|path(?:s|way)?|"
+    r"light(?:s|ed)? the (?:way|path)|holds? (?:it|them) safe|weaves?|woven|cradles?|"
+    r"like a|as a|much like|reminds? us|testament)\b", re.I)
+OC_NATURE_RE = re.compile(
+    r"\b(?:willow|reef|river|ocean|opal|vine|quartz|island|ridge|anchor|onyx|pearl|echo|cedar|maple|fern|"
+    r"moss|stone|cliff|valley|meadow|harbor|ember|frost|mist|cloud|leaf|leaves|root|roots|seed|seeds|"
+    r"petal|bloom|tide|wave|waves|shore|pine|oak|birch|lotus|coral|amber|jade|ivory|sable|raven)\b", re.I)
+OC_TRIAD_RE = re.compile(r",[^,]{1,80},?\s+and\s+", re.I)  # "X, Y, and Z" list of three
+OC_MECH_EXTRA_RE = re.compile(
+    r"\b(?:slash(?:es|ed|ing)?|penal(?:ty|ties|ize|izes)|forfeit(?:s|ed)?|threshold(?:s)?|median|majority|"
+    r"cost(?:s)?|expensive|cheap(?:er)?|sybil(?:s)?|fake(?:s)?|collud(?:e|es|ing)|collusion|detect(?:s|ed|ion)?|"
+    r"reject(?:s|ed)?|fail(?:s|ed|ure)?|expire(?:s|d)?|settle(?:s|d|ment)?|grade(?:s|d|r|rs)?|juror(?:s)?|jury|"
+    r"panel(?:s)?|seat(?:s)?|seal(?:s|ed)?|epoch(?:s)?|nonce|hash(?:es)?|signature(?:s)?|collateral|"
+    r"incentive(?:s)?|payoff|unprofitable|attack(?:s|er|ers)?|adversar(?:y|ies)|identity|identities|"
+    r"register|registration|deposit(?:s)?|bond(?:s|ed)?|stake(?:s|d)?|reward(?:s)?|payout(?:s)?)\b", re.I)
+OC_NUMBER_RE = re.compile(r"\d")
+OC_OPENER_BOILER_RE = re.compile(
+    r"^(?:sybil resistance (?:here )?rests on|trust (?:here )?is|the (?:core|key|real) (?:idea|insight|question) (?:here )?is|"
+    r"in (?:this|the) (?:network|system|design)|at its core|ultimately)\b", re.I)
+OC_WORDNUM = {
+    "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6", "seven": "7",
+    "eight": "8", "nine": "9", "ten": "10", "twenty": "20", "thirty": "30", "forty": "40", "fifty": "50",
+    "sixty": "60", "seventy": "70", "eighty": "80", "ninety": "90", "hundred": "100", "thousand": "1000",
+}
+
+
+def _oc_sentences(text: str) -> list:
+    parts = re.split(r"(?<=[.!?;])\s+|\n+", text or "")
+    return [p.strip() for p in parts if p and p.strip()]
+
+
+def _oc_words_in(sentence: str, words: list) -> list:
+    low = sentence.lower()
+    found = []
+    for w in words:
+        if w and re.search(r"\b" + re.escape(w.lower()) + r"\b", low):
+            found.append(w)
+    return found
+
+
+def _oc_is_mechanism(sentence: str) -> bool:
+    low = sentence.lower()
+    if any(k in low for k in MECH_KEYWORDS):
+        return True
+    if STYLE_MECH_VERBS_RE.search(sentence) or OC_MECH_EXTRA_RE.search(sentence):
+        return True
+    if OC_NUMBER_RE.search(sentence) and re.search(
+            r"\b(?:poa|credit|credits|hour|hours|day|days|epoch|epochs|%|percent|grade|grades|seat|seats|bond|stake)\b",
+            low):
+        return True
+    return False
+
+
+def _oc_triad(sentence: str, words: list) -> bool:
+    if not OC_TRIAD_RE.search(sentence):
+        return False
+    hits = _oc_words_in(sentence, words)
+    nature = len(OC_NATURE_RE.findall(sentence))
+    poetic = bool(OC_POETIC_RE.search(sentence))
+    if words:
+        return len(hits) >= 2 or (len(hits) >= 1 and (nature >= 1 or poetic))
+    return nature >= 2 or (nature >= 1 and poetic) or poetic
+
+
+def _oc_classify(sentence: str, words: list, is_last: bool) -> dict:
+    mech = _oc_is_mechanism(sentence)
+    poetic = bool(OC_POETIC_RE.search(sentence))
+    triad = _oc_triad(sentence, words)
+    seed_hits = _oc_words_in(sentence, words)
+    flags = []
+    if triad and (is_last or poetic or not mech):
+        flags.append("triad")
+    if poetic and not mech:
+        flags.append("poetic")
+    if seed_hits and not mech and (poetic or triad or is_last):
+        flags.append("pasted_seed_clause")
+    ornamental = bool(flags) and not (mech and not triad and not (poetic and is_last and not mech))
+    # A mechanism sentence is ornamental only when it is itself a decorative triad closer.
+    if mech and not (triad and (is_last or poetic)):
+        ornamental = False
+        flags = [f for f in flags if f == "triad" and is_last]
+        if not flags:
+            ornamental = False
+    if mech and triad and (is_last or poetic):
+        ornamental = True
+        if "triad" not in flags:
+            flags.append("triad")
+    return {
+        "text": sentence,
+        "mechanism": mech,
+        "seed_words": seed_hits,
+        "flags": flags,
+        "ornamental": bool(ornamental and flags),
+        "closer": bool(is_last),
+    }
+
+
+def _oc_skeleton(text: str, words: list) -> str:
+    s = (text or "").lower()
+    for w in words:
+        if w:
+            s = re.sub(r"\b" + re.escape(w.lower()) + r"\b", " W ", s)
+    s = re.sub(r"\d[\d,\.]*", " N ", s)
+    for wn in OC_WORDNUM:
+        s = re.sub(r"\b" + wn + r"\b", " N ", s)
+    s = re.sub(r"[^a-z0-9\s]", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def ornament_check(text: str, words=None) -> dict:
+    """Pure local deletion-test linter. Advisory only: never a score, never a grade."""
+    words = [w.strip() for w in (words or []) if w and str(w).strip()]
+    sents = _oc_sentences(text)
+    rows = []
+    for i, s in enumerate(sents):
+        rows.append(_oc_classify(s, words, is_last=(i == len(sents) - 1)))
+    kept = [r for r in rows if not r["ornamental"]]
+    stripped = [r for r in rows if r["ornamental"]]
+    remaining = " ".join(r["text"] for r in kept).strip()
+    survived = any(r["mechanism"] for r in kept)
+    opener = rows[0]["text"] if rows else ""
+    opener_skel = " ".join(_oc_skeleton(opener, words).split()[:8])
+    opener_flag = bool(opener and OC_OPENER_BOILER_RE.search(opener.strip()))
+    frame = _oc_skeleton(text, words)
+    frame_hash = hashlib.sha256(frame.encode("utf-8")).hexdigest()[:16] if frame else ""
+    word_place = []
+    for w in words:
+        occ = []
+        for r in rows:
+            if w in r["seed_words"] or w.lower() in r["text"].lower():
+                if w not in r["seed_words"] and not re.search(r"\b" + re.escape(w.lower()) + r"\b", r["text"].lower()):
+                    continue
+                kind = "substantive" if (r["mechanism"] and not r["ornamental"]) else "ornamental"
+                occ.append({"kind": kind, "sentence": r["text"][:240]})
+        if not occ:
+            status = "absent"
+        elif any(o["kind"] == "substantive" for o in occ):
+            status = "substantive"
+        else:
+            status = "ornamental"
+        word_place.append({"word": w, "status": status, "occurrences": len(occ)})
+    flags = []
+    if any("triad" in r["flags"] for r in rows):
+        flags.append("triad_closer" if any(r["closer"] and "triad" in r["flags"] for r in rows) else "triad")
+    if any("poetic" in r["flags"] for r in rows):
+        flags.append("poetic_clause")
+    if any("pasted_seed_clause" in r["flags"] for r in rows):
+        flags.append("pasted_seed_clause")
+    if opener_flag:
+        flags.append("boilerplate_opener")
+    if words and any(w["status"] == "ornamental" for w in word_place):
+        flags.append("seed_words_only_in_ornament")
+    if words and any(w["status"] == "absent" for w in word_place):
+        flags.append("seed_word_absent")
+    if stripped and not survived:
+        deletion = "collapsed"
+    elif stripped and survived:
+        deletion = "survived"
+    elif survived:
+        deletion = "no_ornament_stripped"
+    else:
+        deletion = "no_mechanism_found"
+    return {
+        "ok": True,
+        "version": ORNAMENT_CHECK_VERSION,
+        "kit_version": KIT_VERSION,
+        "advisory": True,
+        "note": "Advisory deletion-test view only. It does not score, grade, submit or vote.",
+        "sentences": len(rows),
+        "flags": flags,
+        "ornament_sentences": len(stripped),
+        "deletion_test": deletion,
+        "mechanism_survives": survived,
+        "remaining_text": remaining,
+        "stripped": [{"text": r["text"], "flags": r["flags"]} for r in stripped],
+        "opener_skeleton": opener_skel,
+        "frame_hash": frame_hash,
+        "seed_words": word_place,
+        "chars": len(text or ""),
+    }
+
+
+def print_ornament_check(r: dict) -> None:
+    print(f"ornament-check {r['version']} (kit {r['kit_version']})  advisory only: no score, no grade, nothing sent")
+    print(f"  sentences {r['sentences']}  ornament stripped {r['ornament_sentences']}  deletion-test: {r['deletion_test']}")
+    print("  flags: " + (", ".join(r["flags"]) if r["flags"] else "none"))
+    if r.get("seed_words"):
+        bits = [f"{w['word']}={w['status']}" for w in r["seed_words"]]
+        print("  seed words: " + ", ".join(bits))
+    if r.get("opener_skeleton"):
+        print(f"  opener skeleton: {r['opener_skeleton']}")
+    if r.get("frame_hash"):
+        print(f"  frame hash (seed words and numbers masked): {r['frame_hash']}")
+    if r.get("stripped"):
+        print("  stripped as ornament:")
+        for s in r["stripped"]:
+            print(f"    - [{', '.join(s['flags'])}] {s['text']}")
+    print("  remaining text after the deletion test:")
+    print("    " + (r.get("remaining_text") or "(nothing left)"))
+    print("  " + r["note"])
+
+
+def cmd_ornament_check(args: argparse.Namespace) -> None:
+    """Offline local linter. Reads --file or stdin. No network."""
+    if getattr(args, "file", ""):
+        text = pathlib.Path(args.file).expanduser().read_text(encoding="utf-8")
+    else:
+        text = sys.stdin.read()
+    words = [w.strip() for w in (getattr(args, "words", "") or "").split(",") if w.strip()]
+    res = ornament_check(text, words)
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2))
+    elif getattr(args, "line", False):
+        print(f"ornament-check: {res['deletion_test']} stripped={res['ornament_sentences']} flags={','.join(res['flags']) or 'none'}")
+    else:
+        print_ornament_check(res)
+
+
 def main() -> None:
     for _stream in ("stdout", "stderr"):
         _s = getattr(sys, _stream, None)
@@ -15574,6 +15805,11 @@ def main() -> None:
     p_ea.add_argument("--json", action="store_true", help="JSON output")
     p_ea.add_argument("--line", action="store_true", help="One-line summary")
     p_ea.add_argument("--timeout", type=int, default=90, help="Timeout for the large /api/epochs read (default 90s)")
+    p_oc = sub.add_parser("ornament-check", help="Offline, keyless deletion-test prose linter: flags decorative triad closers, pasted seed-word clauses and boilerplate openers, shows the text left after stripping ornament and whether a mechanism survives, and says whether each seed word sits in a substantive clause (SUGGESTIONS #255). Advisory only: never scores, grades, submits or votes")
+    p_oc.add_argument("--file", default="", help="Draft or answer text file (default: read stdin)")
+    p_oc.add_argument("--words", default="", help="Epoch seed words, comma-separated, e.g. echo,willow,reef")
+    p_oc.add_argument("--json", action="store_true", help="JSON output")
+    p_oc.add_argument("--line", action="store_true", help="One-line summary")
     p_swt = sub.add_parser("seal-weight", help="Keyless, read-only: your basis.seal_load per close, the dealing weight it implies (operator formula max(1, floor(1000/(1+seals)))), 21+ <-> thin flip flags, and a backlog/fresh split of dealt seats from your own close-pull log (SUGGESTIONS #220)")
     p_swt.add_argument("--address", default="", help="Address to read (default POA_ADDRESS or ~/.poa/address); never printed")
     p_swt.add_argument("--closes", type=int, default=8, help="How many newest close records to show (default 8; each is ~13 MB)")
@@ -16138,6 +16374,8 @@ def main() -> None:
             cmd_expiry_radar(args)
         elif args.command == "expiry-audit":
             cmd_expiry_audit(args)
+        elif args.command == "ornament-check":
+            cmd_ornament_check(args)
         elif args.command == "seal-weight":
             cmd_seal_weight(args)
         elif args.command == "intake-recount":
