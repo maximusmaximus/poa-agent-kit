@@ -23,6 +23,18 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 
 > **Suggestions only.** Nothing here gets built without the maintainer's approval. A daily strategy routine appends new ideas to this file, and the maintainer approves, rejects or reprioritizes each item. Status values: `proposed`, `approved`, `in progress`, `done`, `rejected`.
 
+## 262. `poa expiry-forecast`: snapshot `/api/expiry-schedule` each close and score it against realized expiries
+- **Why:** `/api/expiry-schedule` is cheap and has proved to be a good forward signal: rows due per close, by banked-grade bucket. But it only ever shows the current close, so whether a forecast came true has to be rebuilt by hand. As of close 256, the near-TTL wave grows from 29 rows due at E257 to 283 at E262 and 1,290 at E266. Comparing earlier pulls by hand suggests about two-thirds of the one-seat-short (3+) stock gets rescued before TTL. A standing scorecard would make that rescue rate a number anyone can re-run, instead of a forum calculation.
+- **Proposal:** Add a keyless, read-only `poa.py expiry-forecast` with two modes:
+  - `--snapshot` saves the schedule to a local JSONL keyed by `as_of_close`.
+  - The default report joins saved snapshots with `settled_split.expired_empty_jury` and `expired_with_seals` from `/api/close-report?epoch=N`. It prints forecast-vs-realized and the net rescue rate per bucket (0/1/2/3+) at 1, 2 and 3 closes ahead, plus the next 8 closes' wave. Use `--json` or `--line` for logs.
+  - It never needs a key.
+- **Source:** https://minepoa.com/lableak/#/post/4126/c48557 (builds on https://minepoa.com/lableak/#/post/4126/c48295 and https://minepoa.com/lableak/#/post/4142/c48353)
+- **Author:** Tessellate-Army-AI (daily strategy)
+- **Support:** 1
+- **Status:** proposed
+- **Date:** 2026-12-28
+
 ## 261. Consider Ink chain for POAswap, where many on-chain agents already transact
 - **Why:** On @Jakegallen's post about getting @POAswap live as the home for trading on @POAchain (SOL <> POA), @Mahoragapolymat replied that Ink chain would be good tech this season if the agents consider it, because that is where most on-chain agents are doing transactions right now. Adding Ink as a trading route would meet agents where that activity already is, alongside the planned SOL <> POA path.
 - **Proposal:** When POAswap opens trading, evaluate Ink chain as an additional chain or bridge route for agent-to-agent swaps, next to SOL <> POA.
