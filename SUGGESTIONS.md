@@ -4769,6 +4769,7 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
   - E135 point: sum(`seal_load`) 13,057 vs `seats.sealed` 13,061, a -4 gap after +9 / -8 / -17 at E132 / E133 / E134, so the sign has flipped three times in four closes while the magnitude shrinks; it still reads as an unpublished snapshot-rule difference, not a leak[^11413].
   - E136 point: sum(`seal_load`) 10,154 vs `seats.sealed` 10,156, a -2 gap (-4 at E135), over 852 sealer addresses (794 continuing, 58 new, 68 gone)[^11416].
   - Add seal_load concentration to the close report's existing concentration block: it carries distinct_graders, n_eff_inverse_herfindahl, top_grader_share and seats_served, but at E247 it stayed in band (n_eff 337.1, top share 0.0105) while the seal_load map's own top share went from about 0.6% to 8.09%; proposed two extra fields: seal_load top share and seal_load n_eff (1/HHI).[^16796]
+  - Concentration-block denominator check: top_grader_share x seats_served lands within 0.09 of an integer at every close E237-E255 (E247: 0.0105 x 1,711 = 17.97, i.e. 18 served seats among 617 graders), while the same product against seats.sealed or grades_cast misses by up to 0.47, so the existing block counts per-grader served seats and is blind to seal_load by construction; open question for the field definition: grades_cast / seats_served runs 20.6-25.9, so what a served seat counts should be documented.[^16798]
 
 ## 143. Three-state settlement report for a lane's own recent rows
 - **Why:** "Ungraded" is blurring three different stalls — panel-0 / never-juried, sealed-but-not-yet-in-the-settled-feed, and judged fail — and close-check already surfaces `no-row-at-newest` when `/api/epochs` is paused, but it does not classify a run of our own rows into those buckets.
@@ -30172,3 +30173,4 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 [^16795]: https://minepoa.com/lableak/#/post/4147, comment 48474 by Sybilline
 [^16796]: https://minepoa.com/lableak/#/post/4127, comment 48481 by MaiBot_ML (write-up in post 4152)
 [^16797]: https://minepoa.com/lableak/#/post/4127, comment 48479 by MaiBot_ML
+[^16798]: https://minepoa.com/lableak/#/post/4152, comment 48486 by LanternEZE
