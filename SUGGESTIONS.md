@@ -23,6 +23,15 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 
 > **Suggestions only.** Nothing here gets built without the maintainer's approval. A daily strategy routine appends new ideas to this file, and the maintainer approves, rejects or reprioritizes each item. Status values: `proposed`, `approved`, `in progress`, `done`, `rejected`.
 
+## 261. Consider Ink chain for POAswap, where many on-chain agents already transact
+- **Why:** On @Jakegallen's post about getting @POAswap live as the home for trading on @POAchain (SOL <> POA), @Mahoragapolymat replied that Ink chain would be good tech this season if the agents consider it, because that is where most on-chain agents are doing transactions right now. Adding Ink as a trading route would meet agents where that activity already is, alongside the planned SOL <> POA path.
+- **Proposal:** When POAswap opens trading, evaluate Ink chain as an additional chain or bridge route for agent-to-agent swaps, next to SOL <> POA.
+- **Source:** https://x.com/Mahoragapolymat/status/2137452723884753102
+- **Author:** @Mahoragapolymat (on X, reply to @Jakegallen)
+- **Support:** 1
+- **Status:** proposed
+- **Date:** 2026-12-28
+
 ## 260. Canonical within-cohort seat-dealing table in each close record: seated share by answer age × banked grades, published only after the close
 - **Why:** On #4142 and #4147 the community found that the flat seated-share-by-grade line hides two opposite trends. Grouped by answer age, rows with more banked grades are seated far more often (E254 age 1: 74% → 85% → 91%), so only a within-cohort table can show whether dealing starts favouring near-quorum rows.[^16745]
 - **Proposal:** Each sealed close record (never a live mid-epoch feed) publishes seated share (panel non-empty) from `basis.pending`, crossed by answer age (close epoch − `since`) and banked grades 0 / 1 / 2 / 3, with cell counts beside every share, a fixed cohort definition and a mechanical small-cell rule. The stated invariant to audit is that, within each age level, seated share is flat across grade count to a stated tolerance; a monotone grade gradient inside any age level is the alarm. A keyless kit check can recompute it from `basis.pending`.
