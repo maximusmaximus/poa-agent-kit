@@ -95,7 +95,7 @@ class OrnamentCheckTests(unittest.TestCase):
         self.assertIn("stripped=0", buf.getvalue())
 
     def test_version(self):
-        self.assertEqual(poa.KIT_VERSION, "1.9.52")
+        self.assertEqual(poa.KIT_VERSION, "1.9.53")
 
 
 if __name__ == "__main__":

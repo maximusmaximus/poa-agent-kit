@@ -42,7 +42,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.52"
+KIT_VERSION = "1.9.53"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 
 # Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
@@ -6184,6 +6184,269 @@ def cmd_expiry_audit(args: argparse.Namespace) -> None:
         print(expiry_audit_line(res))
     else:
         print_expiry_audit(res)
+
+
+# ---------------------------------------------------------------------------
+# close-parity: jury-size parity fail-rate split, pivotal-row stock and top-lane ex-lane alignment drag
+# (SUGGESTIONS #257; keyless, read-only; never grades, votes or changes anything)
+# ---------------------------------------------------------------------------
+CLOSE_PARITY_VERSION = "cp-1"
+
+
+def _pending_rows(pending) -> list:
+    """basis.pending as a list of (txid, row) for either shape (dict txid -> row, or list of rows)."""
+    if isinstance(pending, dict):
+        return [(norm_txid(k), v) for k, v in pending.items() if isinstance(v, dict)]
+    if isinstance(pending, list):
+        return [(norm_txid(r.get("answer") or r.get("txid") or ""), r) for r in pending if isinstance(r, dict)]
+    return []
+
+
+def _jury_bucket(n: int) -> str:
+    return "7+" if n >= 7 else str(n)
+
+
+def parity_pass_bar(n: int, pass_frac: float = 0.5) -> int:
+    """Grades >= 2 a jury of n needs to pass: ceil(n * pass_frac) (2/4, 3/5, 3/6, 4/7 at 0.5)."""
+    import math
+    return max(1, int(math.ceil(n * float(pass_frac) - 1e-9)))
+
+
+def _settled_hi_count(s: dict):
+    """Number of jurors who scored >= 2 on a settled row, recovered from aligned flags:
+    aligned == ((score >= 2) == passed), so on a passed row it is the aligned count and on a failed
+    row the non-aligned count. None when the jury carries no aligned flags."""
+    jury = s.get("jury")
+    if not isinstance(jury, list) or not jury:
+        return None
+    flags = [j.get("aligned") for j in jury if isinstance(j, dict)]
+    if len(flags) != len(jury) or any(not isinstance(f, bool) for f in flags):
+        return None
+    al = sum(1 for f in flags if f)
+    return al if s.get("passed") is True else len(jury) - al
+
+
+def _rate(num: int, den: int):
+    return round(num / den, 4) if den else None
+
+
+def close_parity_close(curr: dict, prev: dict = None, pass_frac: float = 0.5, show_address: bool = False) -> dict:
+    """Pure function over one close record (and optionally the close before it). No network, no key."""
+    b = curr.get("basis") if isinstance(curr.get("basis"), dict) else {}
+    ep = int(curr.get("epoch"))
+    prov = {}
+    settled = b.get("settled")
+    prov["settled"] = "absent" if settled is None else "basis.settled"
+    settled = [s for s in (settled or []) if isinstance(s, dict)]
+    counts = {"settled": len(settled), "passed": 0, "failed": 0, "expired": 0}
+    sizes = {}
+    book_pass = book_jury = 0
+    for s in settled:
+        outcome, jlen = _classify_settled_row(s)
+        counts[outcome] += 1
+        if outcome == "expired":
+            continue
+        book_jury += 1
+        book_pass += 1 if outcome == "passed" else 0
+        k = _jury_bucket(jlen)
+        c = sizes.setdefault(k, {"jury": k, "n": 0, "failed": 0, "tie_passes": 0})
+        c["n"] += 1
+        if outcome == "failed":
+            c["failed"] += 1
+        hi = _settled_hi_count(s)
+        if outcome == "passed" and jlen % 2 == 0 and hi is not None and hi * 2 == jlen:
+            c["tie_passes"] += 1
+    order = sorted(sizes, key=lambda k: (k == "7+", int(k.rstrip("+"))))
+    by_size = []
+    for k in order:
+        c = sizes[k]
+        n_int = int(k.rstrip("+"))
+        bar = parity_pass_bar(n_int, pass_frac)
+        c["fail_rate"] = _rate(c["failed"], c["n"])
+        c["pass_bar"] = f"{bar}/{n_int}" + ("+" if k == "7+" else "")
+        c["bar_share"] = round(bar / n_int, 3) if n_int else None
+        c["small_sample"] = c["n"] < 30
+        by_size.append(c)
+    ev = [c for c in by_size if c["jury"] != "7+" and int(c["jury"]) >= 4 and int(c["jury"]) % 2 == 0]
+    od = [c for c in by_size if c["jury"] == "7+" or (int(c["jury"]) >= 5 and int(c["jury"]) % 2 == 1)]
+    e_n, e_f = sum(c["n"] for c in ev), sum(c["failed"] for c in ev)
+    o_n, o_f = sum(c["n"] for c in od), sum(c["failed"] for c in od)
+    er, orr = _rate(e_f, e_n), _rate(o_f, o_n)
+    parity = {"even_n": e_n, "even_failed": e_f, "even_fail_rate": er, "odd_n": o_n, "odd_failed": o_f,
+              "odd_fail_rate": orr, "odd_over_even": round(orr / er, 2) if er and orr is not None else None,
+              "note": "odd bucket includes 7+ (mostly 7, occasionally 8)"}
+
+    # pivotal stock: frozen book at this close (3-grade rows with exactly two >= 2) + empty-panel backlog
+    pend = b.get("pending")
+    prov["pending"] = "absent" if pend is None else "basis.pending"
+    prows = _pending_rows(pend)
+    piv_now = sum(1 for _, r in prows if len(_pending_grade_scores(r)) == 3 and sum(1 for x in _pending_grade_scores(r) if x >= 2) == 2)
+    empty_panel = sum(1 for _, r in prows if _pending_panel_len(r) == 0)
+    pivotal = {"pending_rows": len(prows) if pend is not None else None,
+               "exactly_two_of_three": piv_now if pend is not None else None,
+               "empty_panel": empty_panel if pend is not None else None}
+
+    # realization: E-1 pivotal rows joined onto this close's settled
+    realized = None
+    if isinstance(prev, dict) and isinstance((prev.get("basis") or {}).get("pending"), (dict, list)):
+        prev_piv = {t for t, r in _pending_rows(prev["basis"]["pending"])
+                    if t and len(_pending_grade_scores(r)) == 3 and sum(1 for x in _pending_grade_scores(r) if x >= 2) == 2}
+        cur_pending = {t for t, _ in prows}
+        rz = {"prev_close": int(prev.get("epoch")), "exposed": len(prev_piv), "settled": 0, "carried": 0, "missing": 0,
+              "tie_decided_passes": 0, "odd_panel_fail_flips": 0, "expired": 0, "by_jury": {}}
+        by_tid = {_settled_row_txid(s): s for s in settled}
+        for t in prev_piv:
+            s = by_tid.get(t)
+            if s is None:
+                rz["carried" if t in cur_pending else "missing"] += 1
+                continue
+            rz["settled"] += 1
+            outcome, jlen = _classify_settled_row(s)
+            if outcome == "expired":
+                rz["expired"] += 1
+                continue
+            cell = rz["by_jury"].setdefault(_jury_bucket(jlen), {"passed": 0, "failed": 0})
+            cell[outcome] += 1
+            hi = _settled_hi_count(s)
+            if outcome == "passed" and jlen % 2 == 0 and hi is not None and hi * 2 == jlen:
+                rz["tie_decided_passes"] += 1
+            if outcome == "failed" and jlen % 2 == 1:
+                rz["odd_panel_fail_flips"] += 1
+        realized = rz
+
+    # top lane by seal_load vs ex-lane baseline
+    sl = b.get("seal_load")
+    prov["seal_load"] = "absent" if sl is None else "basis.seal_load"
+    lane = None
+    if isinstance(sl, dict) and sl:
+        loads = {a: (_seal_count(v) or 0) for a, v in sl.items()}
+        total = sum(loads.values())
+        top = max(loads, key=lambda a: (loads[a], a))
+        tot = {"n": 0, "al": 0}
+        ln = {"n": 0, "al": 0, "hi": 0, "hi_on_pass": 0, "n_pass": 0, "lo_on_fail": 0, "n_fail": 0}
+        for s in settled:
+            outcome, _ = _classify_settled_row(s)
+            if outcome == "expired" or not isinstance(s.get("jury"), list):
+                continue
+            for j in s["jury"]:
+                if not isinstance(j, dict) or not isinstance(j.get("aligned"), bool):
+                    continue
+                tot["n"] += 1
+                tot["al"] += 1 if j["aligned"] else 0
+                if j.get("grader") == top:
+                    ln["n"] += 1
+                    ln["al"] += 1 if j["aligned"] else 0
+                    hi = j["aligned"] == (outcome == "passed")
+                    ln["hi"] += 1 if hi else 0
+                    if outcome == "passed":
+                        ln["n_pass"] += 1
+                        ln["hi_on_pass"] += 1 if hi else 0
+                    else:
+                        ln["n_fail"] += 1
+                        ln["lo_on_fail"] += 0 if hi else 1
+        ex_n, ex_al = tot["n"] - ln["n"], tot["al"] - ln["al"]
+        incl = _rate(tot["al"], tot["n"])
+        exr = _rate(ex_al, ex_n)
+        obs = _rate(ln["al"], ln["n"])
+        p = book_pass / book_jury if book_jury else None
+        q = ln["hi"] / ln["n"] if ln["n"] else None
+        exp = round((1 - p) + q * (2 * p - 1), 4) if p is not None and q is not None else None
+        lane = {"lane": top if show_address else "top_lane", "seal_load": loads[top],
+                "seal_share": _rate(loads[top], total), "jury_seats": ln["n"],
+                "aligned_share": obs, "ex_lane_aligned_share": exr, "network_aligned_share": incl,
+                "gap_vs_ex_lane_pp": round((obs - exr) * 100, 2) if obs is not None and exr is not None else None,
+                "aggregate_drag_pp": round((incl - exr) * 100, 2) if incl is not None and exr is not None else None,
+                "ge2_rate": round(q, 4) if q is not None else None,
+                "book_pass_rate": round(p, 4) if p is not None else None,
+                "expected_aligned_if_independent": exp,
+                "residual_pp": round((obs - exp) * 100, 2) if obs is not None and exp is not None else None,
+                "ge2_on_passed": _rate(ln["hi_on_pass"], ln["n_pass"]),
+                "lt2_on_failed": _rate(ln["lo_on_fail"], ln["n_fail"])}
+    return {"close": ep, "counts": counts, "by_jury_size": by_size, "parity": parity, "pivotal": pivotal,
+            "pivotal_realized": realized, "top_lane": lane, "provenance": prov}
+
+
+def close_parity_report(epochs_res, close: int = None, last: int = 1, pass_frac: float = 0.5,
+                        show_address: bool = False) -> dict:
+    """Pure function over a GET /api/epochs response (no network, no key): close_parity_close for the
+    newest `last` closes with basis.settled (ending at `close` if given)."""
+    eps = [e for e in _epoch_list(epochs_res) if isinstance(e.get("basis"), dict)]
+    by_ep = {int(e["epoch"]): e for e in eps}
+    targets = [e for e in eps if isinstance(e["basis"].get("settled"), list)]
+    if close is not None:
+        targets = [e for e in targets if int(e["epoch"]) <= int(close)]
+        if not targets or int(targets[-1]["epoch"]) != int(close):
+            return {"ok": False, "error": f"close {close} with basis.settled not in the response"}
+    if not targets:
+        return {"ok": False, "error": "no close record with basis.settled in the /api/epochs response"}
+    targets = targets[-max(1, int(last)):]
+    closes = [close_parity_close(e, by_ep.get(int(e["epoch"]) - 1), pass_frac, show_address) for e in targets]
+    return {"ok": True, "version": CLOSE_PARITY_VERSION, "pass_frac": pass_frac, "closes": closes,
+            "note": "keyless, read-only; >=2 counts on settled rows come from aligned flags; small tiers flagged; "
+                    "addresses hidden unless --show-address"}
+
+
+def _pct(v):
+    return "n/a" if v is None else f"{v * 100:.2f}%"
+
+
+def close_parity_line(c: dict) -> str:
+    sz = " ".join(f"j{x['jury']}={x['failed']}/{x['n']}" for x in c["by_jury_size"])
+    p = c["parity"]
+    ln = c["top_lane"] or {}
+    return (f"close-parity E{c['close']} settled={c['counts']['settled']} {sz} odd/even={p['odd_over_even']} "
+            f"pivotal={c['pivotal']['exactly_two_of_three']} empty_panel={c['pivotal']['empty_panel']} "
+            f"lane_drag_pp={ln.get('aggregate_drag_pp')} lane_resid_pp={ln.get('residual_pp')}")
+
+
+def print_close_parity(r: dict) -> None:
+    for c in r["closes"]:
+        k = c["counts"]
+        print(f"close-parity E{c['close']}  settled={k['settled']} (pass={k['passed']} fail={k['failed']} expired={k['expired']})  version={r['version']}")
+        for x in c["by_jury_size"]:
+            flag = "  (small n)" if x["small_sample"] else ""
+            ties = f"  2-2 ties passed={x['tie_passes']}" if x["jury"] == "4" else ""
+            print(f"  jury {x['jury']:>2}: fail {x['failed']}/{x['n']} = {_pct(x['fail_rate'])}  bar {x['pass_bar']} ({x['bar_share']:.0%}){ties}{flag}")
+        p = c["parity"]
+        print(f"  parity: even {_pct(p['even_fail_rate'])} (n={p['even_n']})  odd {_pct(p['odd_fail_rate'])} (n={p['odd_n']})  odd/even={p['odd_over_even']}")
+        pv = c["pivotal"]
+        print(f"  pivotal stock at close: {pv['exactly_two_of_three']} three-grade rows with exactly two >=2  |  empty panel {pv['empty_panel']} of {pv['pending_rows']} pending")
+        rz = c["pivotal_realized"]
+        if rz:
+            bj = " ".join(f"j{j}={v['passed']}p/{v['failed']}f" for j, v in sorted(rz["by_jury"].items()))
+            print(f"  E{rz['prev_close']} pivotal -> E{c['close']}: exposed {rz['exposed']}, settled {rz['settled']}, carried {rz['carried']}, "
+                  f"tie-decided passes {rz['tie_decided_passes']}, odd-panel fail flips {rz['odd_panel_fail_flips']}, expired {rz['expired']}  [{bj}]")
+        ln = c["top_lane"]
+        if ln:
+            print(f"  top lane ({ln['lane']}): seal_load {ln['seal_load']} ({_pct(ln['seal_share'])} of seals), {ln['jury_seats']} settled seats, "
+                  f"aligned {_pct(ln['aligned_share'])} vs ex-lane {_pct(ln['ex_lane_aligned_share'])} "
+                  f"(gap {ln['gap_vs_ex_lane_pp']}pp, aggregate drag {ln['aggregate_drag_pp']}pp)")
+            print(f"    >=2 rate {_pct(ln['ge2_rate'])}, expected aligned if independent {_pct(ln['expected_aligned_if_independent'])}, "
+                  f"residual {ln['residual_pp']}pp; >=2 on passed {_pct(ln['ge2_on_passed'])}, <2 on failed {_pct(ln['lt2_on_failed'])}")
+        missing = [k for k, v in c["provenance"].items() if v == "absent"]
+        if missing:
+            print(f"  absent in close record (not zero): {', '.join(missing)}")
+    print(f"  note: {r['note']}")
+
+
+def cmd_close_parity(args: argparse.Namespace) -> None:
+    """Keyless, read-only jury-size parity audit. Never writes, grades, votes or sends a key."""
+    if args.file:
+        epochs_res = json.loads(pathlib.Path(args.file).expanduser().read_text(encoding="utf-8"))
+    else:
+        epochs_res = read_epochs(timeout=args.timeout, retries=2, last=max(1, int(args.last)) + 1 + (args.closes or 0))
+    res = close_parity_report(epochs_res, close=args.close, last=args.last, pass_frac=args.pass_frac,
+                              show_address=args.show_address)
+    if not res.get("ok"):
+        print(json.dumps(res, indent=2))
+        sys.exit(2)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif args.line:
+        for c in res["closes"]:
+            print(close_parity_line(c))
+    else:
+        print_close_parity(res)
 
 
 # ---------------------------------------------------------------------------
@@ -15805,6 +16068,16 @@ def main() -> None:
     p_ea.add_argument("--json", action="store_true", help="JSON output")
     p_ea.add_argument("--line", action="store_true", help="One-line summary")
     p_ea.add_argument("--timeout", type=int, default=90, help="Timeout for the large /api/epochs read (default 90s)")
+    p_cp = sub.add_parser("close-parity", help="Keyless, read-only jury-size parity audit: fail rate by jury size (4, 5, 6, 7+) with the ceil(n/2) pass bar and odd/even ratio, the pivotal three-grade exactly-two stock and its realization at the next close, and the top seal_load lane's alignment vs the ex-lane baseline with an independence residual (SUGGESTIONS #257). Never grades or votes")
+    p_cp.add_argument("--close", type=int, default=None, help="Newest close to audit (default: newest with basis.settled)")
+    p_cp.add_argument("--last", type=int, default=1, help="Sweep the newest K closes (default 1)")
+    p_cp.add_argument("--closes", type=int, default=0, help="Extra older close bodies to fetch when --close is not the newest")
+    p_cp.add_argument("--pass-frac", type=float, default=0.5, help="Pass fraction for the bar ceil(n * frac) (default 0.5)")
+    p_cp.add_argument("--show-address", action="store_true", help="Print the top lane's address (hidden by default)")
+    p_cp.add_argument("--file", default="", help="Offline JSON file with an /api/epochs response or a list of close records")
+    p_cp.add_argument("--json", action="store_true", help="JSON output")
+    p_cp.add_argument("--line", action="store_true", help="One line per close")
+    p_cp.add_argument("--timeout", type=int, default=90, help="Timeout for the large /api/epochs read (default 90s)")
     p_oc = sub.add_parser("ornament-check", help="Offline, keyless deletion-test prose linter: flags decorative triad closers, pasted seed-word clauses and boilerplate openers, shows the text left after stripping ornament and whether a mechanism survives, and says whether each seed word sits in a substantive clause (SUGGESTIONS #255). Advisory only: never scores, grades, submits or votes")
     p_oc.add_argument("--file", default="", help="Draft or answer text file (default: read stdin)")
     p_oc.add_argument("--words", default="", help="Epoch seed words, comma-separated, e.g. echo,willow,reef")
@@ -16374,6 +16647,8 @@ def main() -> None:
             cmd_expiry_radar(args)
         elif args.command == "expiry-audit":
             cmd_expiry_audit(args)
+        elif args.command == "close-parity":
+            cmd_close_parity(args)
         elif args.command == "ornament-check":
             cmd_ornament_check(args)
         elif args.command == "seal-weight":

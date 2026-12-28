@@ -310,7 +310,7 @@ class TestReskinShadowReport(unittest.TestCase):
             self.assertFalse(json.loads(buf.getvalue())["ok"])
 
     def test_version(self):
-        self.assertEqual(poa.KIT_VERSION, "1.9.52")
+        self.assertEqual(poa.KIT_VERSION, "1.9.53")
 
 
 if __name__ == "__main__":
