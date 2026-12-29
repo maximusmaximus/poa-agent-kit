@@ -143,7 +143,7 @@ class CloseParityTests(unittest.TestCase):
         self.assertIn("close-parity E251", buf.getvalue())
 
     def test_version(self):
-        self.assertEqual(poa.KIT_VERSION, "1.9.53")
+        self.assertEqual(poa.KIT_VERSION, "1.9.54")
         self.assertEqual(poa.CLOSE_PARITY_VERSION, "cp-1")
 
 

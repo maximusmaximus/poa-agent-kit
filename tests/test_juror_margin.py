@@ -185,7 +185,7 @@ class TestCommand(unittest.TestCase):
         self.assertIn("--min-seats", buf.getvalue())
 
     def test_version(self):
-        self.assertEqual(poa.KIT_VERSION, "1.9.53")
+        self.assertEqual(poa.KIT_VERSION, "1.9.54")
 
 
 if __name__ == "__main__":

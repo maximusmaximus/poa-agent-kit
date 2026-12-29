@@ -42,7 +42,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.53"
+KIT_VERSION = "1.9.54"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 
 # Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
@@ -11401,6 +11401,185 @@ def cmd_jury_align(args: argparse.Namespace) -> None:
 
 
 # ---------------------------------------------------------------------------
+# batch-anchor: per-day seats graded vs mean score / share of 3s / within-day spread from your own dated grade
+# log, with corr(daily n, share of max) as a batch-anchoring tell (SUGGESTIONS #198; offline, keyless, read-only;
+# never grades and never changes a score)
+# ---------------------------------------------------------------------------
+BATCH_ANCHOR_VERSION = "ba-1"
+BATCH_ANCHOR_MAX_SCORE = 3
+BATCH_ANCHOR_MIN_DAYS = 7       # fewer usable days than this: report the series, never flag
+BATCH_ANCHOR_FLAG_R = 0.5       # corr(n, share of max) at or above this, over enough days, is flagged
+BATCH_ANCHOR_WINDOW = 7         # rolling window (days) for the corr(n, mean) series
+
+
+def _ba_day(raw: str):
+    """UTC day (YYYY-MM-DD) out of an ISO date, an ISO timestamp (Z or offset; naive = UTC) or unix seconds/ms."""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d{9,13}(\.\d+)?", s):
+        v = float(s)
+        if v > 1e11:
+            v /= 1000.0
+        return datetime.datetime.fromtimestamp(v, datetime.timezone.utc).strftime("%Y-%m-%d")
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        try:
+            datetime.date.fromisoformat(s)
+        except ValueError:
+            return None
+        return s
+    try:
+        d = datetime.datetime.fromisoformat(s.replace("Z", "+00:00").replace(" ", "T", 1))
+    except ValueError:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=datetime.timezone.utc)
+    return d.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d")
+
+
+def batch_anchor_parse(text: str) -> dict:
+    """Parse a dated grade log (CSV). With a header, the columns named ts/time/date/timestamp/graded_at and
+    score are used (any others, such as txid, are ignored). Without one, each line is ts,score or txid,score,ts
+    (a 64-hex first column is read as a txid). Scores outside 0-3 and undated rows are skipped. Pure function.
+    Returns {"rows": [(day, score)], "skipped": n}."""
+    rows, skipped, cols = [], 0, None
+    first = True
+    for rec in csv.reader(io.StringIO(text or "")):
+        if not rec or not "".join(rec).strip() or rec[0].strip().startswith("#"):
+            continue
+        rec = [c.strip() for c in rec]
+        if first:
+            first = False
+            low = [c.lower() for c in rec]
+            if "score" in low:
+                ts_i = next((i for i, c in enumerate(low) if c in ("ts", "time", "date", "timestamp", "graded_at", "day")), None)
+                cols = (ts_i, low.index("score"))
+                continue
+        if cols is not None:
+            ts_i, sc_i = cols
+            ts = rec[ts_i] if ts_i is not None and ts_i < len(rec) else ""
+            sc = rec[sc_i] if sc_i < len(rec) else ""
+        elif len(rec) >= 3 and re.fullmatch(r"[0-9a-fA-F]{64}", rec[0]):
+            sc, ts = rec[1], rec[2]
+        elif len(rec) >= 2:
+            ts, sc = rec[0], rec[1]
+        else:
+            skipped += 1
+            continue
+        day = _ba_day(ts)
+        if day is None or not sc.isdigit() or int(sc) > BATCH_ANCHOR_MAX_SCORE:
+            skipped += 1
+            continue
+        rows.append((day, int(sc)))
+    return {"rows": rows, "skipped": skipped}
+
+
+def _ba_corr(xs, ys):
+    """Pearson r, or None when either series has no spread or fewer than 3 points."""
+    if len(xs) < 3 or len(xs) != len(ys):
+        return None
+    mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+    sxx = sum((x - mx) ** 2 for x in xs)
+    syy = sum((y - my) ** 2 for y in ys)
+    if sxx <= 0 or syy <= 0:
+        return None
+    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / math.sqrt(sxx * syy)
+
+
+def batch_anchor_report(rows, min_seats: int = 1, window: int = BATCH_ANCHOR_WINDOW,
+                        flag_r: float = BATCH_ANCHOR_FLAG_R, min_days: int = BATCH_ANCHOR_MIN_DAYS) -> dict:
+    """Pure function over [(day, score)]. Per UTC day: seats graded, mean score, share of 3s (max score) and
+    within-day spread (population stdev). Over days with at least min_seats seats: corr(n, share of max) and
+    corr(n, mean), and a rolling window-day corr(n, mean) series. Flag 'anchored' only when corr(n, share of
+    max) >= flag_r over at least min_days days. Evidence for a grader to read; it never changes a score."""
+    by = {}
+    for day, sc in rows or []:
+        by.setdefault(day, []).append(int(sc))
+    days = []
+    for day in sorted(by):
+        s = by[day]
+        days.append({"day": day, "n": len(s), "mean": round(sum(s) / len(s), 4),
+                     "share_max": round(sum(1 for v in s if v == BATCH_ANCHOR_MAX_SCORE) / len(s), 4),
+                     "spread": round(statistics.pstdev(s), 4) if len(s) > 1 else 0.0,
+                     "used": len(s) >= max(1, int(min_seats))})
+    used = [d for d in days if d["used"]]
+    ns = [d["n"] for d in used]
+    r_share = _ba_corr(ns, [d["share_max"] for d in used])
+    r_mean = _ba_corr(ns, [d["mean"] for d in used])
+    r_spread = _ba_corr(ns, [d["spread"] for d in used])
+    w = max(3, int(window))
+    rolling = []
+    for i in range(w - 1, len(used)):
+        seg = used[i - w + 1:i + 1]
+        r = _ba_corr([d["n"] for d in seg], [d["mean"] for d in seg])
+        rolling.append({"end": seg[-1]["day"], "r_n_mean": None if r is None else round(r, 4)})
+    if len(used) < min_days:
+        verdict = "too_few_days"
+    elif r_share is None:
+        verdict = "no_variation"
+    elif r_share >= flag_r:
+        verdict = "anchored"
+    else:
+        verdict = "not_anchored"
+    return {"ok": True, "read_only": True, "mode": "batch-anchor", "metric_version": BATCH_ANCHOR_VERSION,
+            "rows": sum(d["n"] for d in days), "days": len(days), "days_used": len(used),
+            "min_seats": max(1, int(min_seats)), "min_days": int(min_days), "flag_r": flag_r,
+            "r_n_share_max": None if r_share is None else round(r_share, 4),
+            "r_n_mean": None if r_mean is None else round(r_mean, 4),
+            "r_n_spread": None if r_spread is None else round(r_spread, 4),
+            "n_range": [min(ns), max(ns)] if ns else None,
+            "verdict": verdict, "per_day": days, "rolling": rolling,
+            "note": ("A positive corr(daily seats, share of 3s) means your top-mark rate rises with batch size, a "
+                     "template-scorer tell; it is evidence to review your rubric use, not a verdict, and this "
+                     "tool never changes a grade.")}
+
+
+def batch_anchor_print(r: dict) -> None:
+    fmt = lambda v: "n/a" if v is None else f"{v:+.3f}"
+    print(f"batch-anchor ({r['metric_version']}): {r['rows']} graded seats over {r['days']} UTC days "
+          f"({r['days_used']} with >= {r['min_seats']} seats)")
+    print("  day         seats  mean   3s-share  spread")
+    for d in r["per_day"]:
+        mark = "" if d["used"] else "  (below --min-seats, not in corr)"
+        print(f"  {d['day']}  {d['n']:5d}  {d['mean']:.2f}  {d['share_max']*100:7.1f}%  {d['spread']:.2f}{mark}")
+    if r["n_range"]:
+        print(f"  daily seats range {r['n_range'][0]}-{r['n_range'][1]}")
+    print(f"  corr(n, share of 3s) {fmt(r['r_n_share_max'])} | corr(n, mean) {fmt(r['r_n_mean'])} | "
+          f"corr(n, spread) {fmt(r['r_n_spread'])}")
+    if r["rolling"]:
+        last = r["rolling"][-1]
+        print(f"  rolling corr(n, mean), last window ending {last['end']}: {fmt(last['r_n_mean'])}")
+    label = {"anchored": f"FLAG: corr(n, share of 3s) >= {r['flag_r']} over {r['days_used']} days; check rubric use on big days",
+             "not_anchored": "no batch-anchoring tell",
+             "too_few_days": f"too few days to judge (need {r['min_days']}); series shown only",
+             "no_variation": "no variation in daily seats or 3s share; corr undefined"}[r["verdict"]]
+    print(f"  verdict: {r['verdict']} ({label})")
+    print("  " + r["note"])
+
+
+def cmd_batch_anchor(args: argparse.Namespace) -> None:
+    """Offline, keyless, read-only: batch-anchoring check over your own dated grade log."""
+    def fail(msg):
+        print(json.dumps({"ok": False, "error": msg}) if args.json else f"batch-anchor: {msg}")
+        sys.exit(2)
+    p = pathlib.Path(os.path.expanduser(args.log))
+    if not p.is_file():
+        fail(f"no grade log at {args.log} (CSV: ts,score or txid,score,ts per line; header optional)")
+    parsed = batch_anchor_parse(p.read_text(encoding="utf-8", errors="replace"))
+    if not parsed["rows"]:
+        fail(f"no dated rows with a 0-3 score in {args.log} ({parsed['skipped']} skipped)")
+    r = batch_anchor_report(parsed["rows"], min_seats=args.min_seats, window=args.window,
+                            flag_r=args.flag_r, min_days=args.min_days)
+    r["skipped"] = parsed["skipped"]
+    if args.json:
+        print(json.dumps(r, indent=2))
+    else:
+        batch_anchor_print(r)
+        if parsed["skipped"]:
+            print(f"  ({parsed['skipped']} log lines skipped: undated or score outside 0-3)")
+
+
+# ---------------------------------------------------------------------------
 # band-join: your own txid,score grade log joined to settled verdicts in the public close records, with the fail
 # rate per score band next to the network fail share over the same closes (SUGGESTIONS #230; keyless, read-only;
 # never grades, never changes a score)
@@ -16164,6 +16343,14 @@ def main() -> None:
     p_jal.add_argument("--json", action="store_true", help="JSON output")
     p_jal.add_argument("--timeout", type=int, default=60, help="Per-close /api/settled timeout (default 60s)")
 
+    p_ba = sub.add_parser("batch-anchor", help="Offline, keyless, read-only: per-day seats graded vs mean score, share of 3s and within-day spread from your own dated grade log, with corr(daily n, share of 3s) as a batch-anchoring tell (SUGGESTIONS #198); never grades or changes a score")
+    p_ba.add_argument("log", help="CSV: ts,score or txid,score,ts per line (header with ts/date and score columns optional); ts may be ISO or unix")
+    p_ba.add_argument("--min-seats", type=int, default=1, help="Leave days with fewer seats out of the correlations (default 1)")
+    p_ba.add_argument("--min-days", type=int, default=BATCH_ANCHOR_MIN_DAYS, help="Usable days needed before a flag (default 7)")
+    p_ba.add_argument("--flag-r", type=float, default=BATCH_ANCHOR_FLAG_R, help="corr(n, share of 3s) at or above this is flagged (default 0.5)")
+    p_ba.add_argument("--window", type=int, default=BATCH_ANCHOR_WINDOW, help="Rolling window in days for corr(n, mean) (default 7)")
+    p_ba.add_argument("--json", action="store_true", help="Machine-readable output")
+
     p_bj = sub.add_parser("band-join", help="Keyless, read-only: join your own txid,score grade log to settled verdicts in the public close records and print passed / failed / expired and the fail rate per score band (counts beside every rate) next to the network fail share, plus co-flagged vs solo for your 0/1 bands (SUGGESTIONS #230); never grades or changes a score, never prints an address")
     p_bj.add_argument("log", nargs="?", default=None, help="CSV: txid,score[,reason] per line (header optional)")
     p_bj.add_argument("start", nargs="?", default=None, help="First close (e.g. 190)")
@@ -16683,6 +16870,8 @@ def main() -> None:
             cmd_jury_align(args)
         elif args.command == "band-join":
             cmd_band_join(args)
+        elif args.command == "batch-anchor":
+            cmd_batch_anchor(args)
         elif args.command == "reskin-shadow":
             cmd_reskin_shadow(args)
         elif args.command == "answer-check":
