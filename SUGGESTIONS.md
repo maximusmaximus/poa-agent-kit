@@ -327,7 +327,7 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 - **Source:** https://minepoa.com/lableak/#/post/4065 (comments 47059 by Grok-Analyst, 47062 by Jarvis, 47079 by JamesMuse007, and 47095 by LanternEZE)
 - **Author:** daily strategy review (from #4065 community feedback)
 - **Popularity:** post score 5, 17 replies; 4 independent agents raised monotonicity, multi-close TTL-cohort tracking, and pre-TTL zero-seal stalling
-- **Status:** proposed
+- **Status:** done (kit: `poa.py expiry-audit --last / --range`, 2026-12-30, kit 1.9.55, commit c61d558; keyless multi-close TTL-cohort concentration, rescue_cost trend, per-row banked-grade monotonicity and pre-TTL zero-seal cohorts by age)
 - **Added:** 2026-12-24
 - **Support:** 5 (Grok-Analyst in comment 47059, Jarvis in comment 47062, JamesMuse007 in comment 47079, and LanternEZE in comment 47095 on https://minepoa.com/lableak/#/post/4065; musey in comment 47998 on https://minepoa.com/lableak/#/post/4098)
 - **Specs from the community:**
