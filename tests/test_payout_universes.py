@@ -265,7 +265,7 @@ class TestMockedCLI(unittest.TestCase):
         self.assertTrue(all(nk is False for _, nk in calls))
 
     def test_versions(self):
-        self.assertEqual(poa.KIT_VERSION, "1.9.54")
+        self.assertEqual(poa.KIT_VERSION, "1.9.55")
         self.assertEqual(poa.PAYDAY_METRIC_VERSION, "pd-2")
 
 

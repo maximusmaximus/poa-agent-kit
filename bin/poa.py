@@ -42,7 +42,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.54"
+KIT_VERSION = "1.9.55"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 
 # Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
@@ -6146,8 +6146,551 @@ def print_expiry_audit(r: dict) -> None:
     print(f"  note: {r['schema_note']}")
 
 
+# ---------------------------------------------------------------------------
+# expiry-audit v2: multi-close sweep (SUGGESTIONS #254; keyless, read-only)
+# ---------------------------------------------------------------------------
+EXPIRY_SWEEP_VERSION = "ea-2"
+EXPIRY_SWEEP_MAX = 64
+
+
+def _ea_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _ea_rate(n: int, d: int):
+    return round(n / d, 4) if d else None
+
+
+def _ea_banked(row: dict):
+    """Banked grade count, or None when the row does not publish one (unknown is not zero)."""
+    g = row.get("grades")
+    if isinstance(g, list):
+        return len(g)
+    b = row.get("grades_banked")
+    return b if _ea_int(b) and b >= 0 else None
+
+
+def _ea_panel_known(row: dict) -> bool:
+    p = row.get("panel")
+    return isinstance(p, list) or (_ea_int(p) and p >= 0)
+
+
+def _ea_pending(ep: dict) -> dict:
+    p = ep["basis"]["pending"]
+    return {norm_txid(k): v for k, v in p.items() if isinstance(v, dict) and norm_txid(k)}
+
+
+def _ea_compact(ep):
+    """Keep only the fields an expiry audit reads."""
+    if not isinstance(ep, dict) or "epoch" not in ep:
+        return ep
+    out = {"epoch": ep["epoch"]}
+    b = ep.get("basis")
+    if isinstance(b, dict):
+        out["basis"] = {k: b[k] for k in ("pending", "settled") if k in b}
+    return out
+
+
+def parse_expiry_range(s: str) -> tuple:
+    m = re.fullmatch(r"\s*[Ee]?(\d+)\.\.[Ee]?(\d+)\s*", str(s))
+    if not m:
+        raise ValueError("--range must be E_start..E_end, for example 262..265")
+    start, end = int(m.group(1)), int(m.group(2))
+    if end < start:
+        raise ValueError("--range end must not be before its start")
+    return start, end
+
+
+def _ea_check_size(start: int, end: int) -> None:
+    if start < 1:
+        raise ValueError(f"E{start} needs a prior close E{start - 1}; the first auditable close is E1")
+    if end - start + 1 > EXPIRY_SWEEP_MAX:
+        raise ValueError(f"sweep is limited to {EXPIRY_SWEEP_MAX} closes per run")
+
+
+def _ea_monotonicity(prev: dict, curr: dict, n: int) -> dict:
+    """Per-row check over every row still pending in both closes, whatever its panel."""
+    unchanged = increased = unknown = 0
+    decreases = []
+    common = sorted(prev.keys() & curr.keys())
+    for tid in common:
+        before, after = _ea_banked(prev[tid]), _ea_banked(curr[tid])
+        if before is None or after is None:
+            unknown += 1
+        elif after < before:
+            decreases.append({"answer": tid, "before": before, "after": after, "lost": before - after})
+        elif after > before:
+            increased += 1
+        else:
+            unchanged += 1
+
+    def total(rows):
+        return sum(g for g in (_ea_banked(r) for r in rows.values()) if g is not None)
+
+    pt, ct = total(prev), total(curr)
+    return {
+        "from_close": n - 1, "to_close": n, "carried_rows": len(common),
+        "compared": len(common) - unknown, "unchanged": unchanged, "increased": increased,
+        "decreased": len(decreases), "unknown": unknown, "decreases": decreases,
+        "status": "decreased" if decreases else ("unknown" if unknown else "ok"),
+        "aggregate": {
+            "prev_banked_total": pt, "curr_banked_total": ct, "curr_minus_prev": ct - pt,
+            "regressed": ct < pt,
+            "note": "Whole-book totals also fall when graded rows settle; this is separate from the per-row check.",
+        },
+    }
+
+
+def _ea_stalled(pend: dict, n: int, ttl: int, stalled_age: int, quorum: int) -> dict:
+    cells = {}
+    empty_p = zero = banked_empty = unknown_panel = unknown_grades = unknown_age = 0
+    tiers = {}
+    for r in pend.values():
+        if not _ea_panel_known(r):
+            unknown_panel += 1
+            continue
+        g = _ea_banked(r)
+        if g is None:
+            unknown_grades += 1
+        if _panel_len(r) != 0:
+            continue
+        empty_p += 1
+        if g is None:
+            continue
+        tier = str(g) if g < quorum else f"{quorum}+"
+        tiers[tier] = tiers.get(tier, 0) + 1
+        if g > 0:
+            banked_empty += 1
+            continue
+        zero += 1
+        since = r.get("since")
+        if not _ea_int(since) or since > n:
+            unknown_age += 1
+            continue
+        age = n - since
+        c = cells.setdefault(age, {"since": since, "age": age, "ttl_close": since + ttl,
+                                   "epochs_to_ttl": since + ttl - n, "count": 0})
+        c["count"] += 1
+    cohorts = [cells[a] for a in sorted(cells)]
+    total = len(pend)
+    return {
+        "pending_total": total,
+        "panel_empty": empty_p,
+        "panel_empty_share": _ea_rate(empty_p, total),
+        "zero_grade_empty_panel": zero,
+        "zero_grade_empty_panel_share": _ea_rate(zero, total),
+        "banked_empty_panel": banked_empty,
+        "empty_panel_by_grades": dict(sorted(tiers.items(), key=lambda kv: int(kv[0].rstrip("+")))),
+        "stalled_age": stalled_age,
+        "stalled_total": sum(c["count"] for c in cohorts if c["age"] >= stalled_age),
+        "due_next_close": sum(c["count"] for c in cohorts if c["epochs_to_ttl"] == 1),
+        "past_or_at_ttl": sum(c["count"] for c in cohorts if c["epochs_to_ttl"] <= 0),
+        "cohorts": cohorts, "unknown_panel": unknown_panel,
+        "unknown_grades": unknown_grades, "unknown_age": unknown_age,
+    }
+
+
+def _ea_sweep_one(prev_ep: dict, curr_ep: dict, n: int, quorum: int, ttl: int, stalled_age: int) -> dict:
+    for e, label in ((prev_ep, n - 1), (curr_ep, n)):
+        b = e.get("basis")
+        if not isinstance(b, dict) or not isinstance(b.get("pending"), dict):
+            raise ValueError(f"close E{label} with basis.pending is required for the sweep")
+    cb = curr_ep["basis"]
+    if not isinstance(cb.get("settled"), list):
+        raise ValueError(f"close E{n} with basis.settled is required for the sweep")
+    r = expiry_audit_report([prev_ep, curr_ep], close=n, quorum=quorum, ttl=ttl)
+    if not r.get("ok"):
+        raise ValueError(str(r.get("error")))
+    prev, curr = _ea_pending(prev_ep), _ea_pending(curr_ep)
+    cohorts = {}
+    unknown_cohort = expired = 0
+    outcomes = {}
+    for s in cb["settled"]:
+        if not isinstance(s, dict):
+            continue
+        outcome, _ = _classify_settled_row(s)
+        tid = _settled_row_txid(s)
+        if tid:
+            outcomes[tid] = outcome
+        if outcome != "expired":
+            continue
+        expired += 1
+        pr = prev.get(tid)
+        since = pr.get("since") if isinstance(pr, dict) else None
+        if not _ea_int(since):
+            since = s.get("since") if _ea_int(s.get("since")) else None
+        if since is None:
+            unknown_cohort += 1
+        else:
+            cohorts[since] = cohorts.get(since, 0) + 1
+    ordered = sorted(cohorts.items(), key=lambda kv: (-kv[1], kv[0]))
+    top = ordered[0] if ordered else None
+    at_ttl = sum(c for since, c in cohorts.items() if since + ttl == n)
+
+    due = {"since_at_or_before": n - ttl, "due": 0, "passed": 0, "failed": 0, "expired": 0,
+           "still_pending": 0, "missing": 0}
+    for tid, pr in prev.items():
+        if _ea_int(pr.get("since")) and pr["since"] + ttl <= n:
+            due["due"] += 1
+            if tid in outcomes:
+                due[outcomes[tid]] += 1
+            elif tid in curr:
+                due["still_pending"] += 1
+            else:
+                due["missing"] += 1
+
+    j = r["join"]
+    return {
+        "close": n, "prev_close": n - 1,
+        "settled": j["settled_total"], "passed": j["passed_total"], "failed": j["failed_total"],
+        "expired": expired, "expired_empty_jury": j["expired_empty_jury"],
+        "expired_empty_jury_share": _ea_rate(j["expired_empty_jury"], j["settled_total"]),
+        "expired_banked_histogram": r["expired"]["banked_histogram"],
+        "ttl_cohorts": {
+            "by_since": {str(k): v for k, v in sorted(cohorts.items())},
+            "distinct_cohorts": len(cohorts),
+            "dominant_since": top[0] if top else None,
+            "dominant_count": top[1] if top else 0,
+            "dominant_share": _ea_rate(top[1], expired) if top else None,
+            "at_ttl": at_ttl,
+            "at_ttl_share": _ea_rate(at_ttl, expired) if expired else None,
+            "unknown_cohort": unknown_cohort,
+            "single_cohort": (len(cohorts) == 1 and unknown_cohort == 0) if expired else None,
+        },
+        "nominal_due": due,
+        "rescue_cost": dict(r["expired"]["rescue_cost"]),
+        "monotonicity": _ea_monotonicity(prev, curr, n),
+        "zero_seal": _ea_stalled(curr, n, ttl, stalled_age, quorum),
+    }
+
+
+def _ea_counter_entries(obj) -> dict:
+    """Saved hosted aggregate counters: [{epoch, grades_banked...}] or {epochs|closes: [...]}."""
+    if isinstance(obj, dict):
+        obj = obj.get("epochs", obj.get("closes"))
+    if not isinstance(obj, list):
+        raise ValueError("--counter-file must be a JSON list of {epoch, ...counts} or {epochs: [...]}")
+    out = {}
+    for e in obj:
+        if not isinstance(e, dict) or not _ea_int(e.get("epoch")):
+            raise ValueError("each --counter-file entry needs an integer epoch")
+        vals = {}
+        for k in ("grades_banked", "banked_grades", "pending_grades", "grades_total"):
+            if k in e:
+                if not _ea_int(e[k]) or e[k] < 0:
+                    raise ValueError(f"E{e['epoch']} counter {k} must be a non-negative integer")
+                vals[k] = e[k]
+        if not vals:
+            raise ValueError(f"E{e['epoch']} has no counter (use grades_banked, banked_grades, pending_grades or grades_total)")
+        if e["epoch"] in out:
+            raise ValueError(f"duplicate E{e['epoch']} in --counter-file")
+        out[e["epoch"]] = vals
+    return out
+
+
+def expiry_sweep_finish(start: int, end: int, load, *, quorum: int = 4, ttl: int = 16,
+                        stalled_age: int = 4, counters=None) -> dict:
+    """Walk E<start>..E<end> in order, loading each close once and keeping two closes in memory."""
+    try:
+        _ea_check_size(start, end)
+        closes = []
+        prev = load(start - 1)
+        for n in range(start, end + 1):
+            curr = load(n)
+            for e, want in ((prev, n - 1), (curr, n)):
+                if not isinstance(e, dict) or e.get("epoch") != want:
+                    raise ValueError(f"close E{want} is missing from the sweep; no closes are skipped")
+            c = _ea_sweep_one(prev, curr, n, max(1, int(quorum)), int(ttl), int(stalled_age))
+            before = closes[-1]["rescue_cost"] if closes else None
+            c["rescue_cost_delta"] = ({k: c["rescue_cost"][k] - before[k] for k in c["rescue_cost"]}
+                                      if before is not None else None)
+            closes.append(c)
+            prev = curr
+    except ValueError as ex:
+        return {"ok": False, "error": str(ex)}
+
+    counter_checks = []
+    if counters is not None:
+        for c in closes:
+            n = c["close"]
+            a, b = counters.get(n - 1, {}), counters.get(n, {})
+            m = c["monotonicity"]
+            for k in sorted(a.keys() & b.keys()):
+                reg = b[k] < a[k]
+                if reg and m["decreased"]:
+                    label = "aggregate_and_rows_decreased"
+                elif reg and m["unknown"]:
+                    label = "aggregate_only_rows_partly_unknown"
+                elif reg:
+                    label = "aggregate_only_no_row_decrease"
+                elif m["decreased"]:
+                    label = "row_decrease_only"
+                else:
+                    label = "no_decrease"
+                counter_checks.append({"from_close": n - 1, "to_close": n, "counter": k,
+                                       "before": a[k], "after": b[k], "aggregate_decreased": reg,
+                                       "rows_decreased": m["decreased"], "classification": label})
+
+    first, last = closes[0], closes[-1]
+    with_exp = [c for c in closes if c["expired"]]
+    statuses = [c["monotonicity"]["status"] for c in closes]
+    return {
+        "ok": True, "read_only": True, "version": EXPIRY_SWEEP_VERSION, "kit_version": KIT_VERSION,
+        "start": start, "end": end, "quorum": max(1, int(quorum)), "ttl": int(ttl),
+        "stalled_age": int(stalled_age), "closes": closes,
+        "summary": {
+            "closes": len(closes),
+            "expired_total": sum(c["expired"] for c in closes),
+            "closes_with_expiries": len(with_exp),
+            "single_cohort_closes": sum(1 for c in with_exp if c["ttl_cohorts"]["single_cohort"]),
+            "all_at_ttl": (all(c["ttl_cohorts"]["at_ttl"] == c["expired"] for c in with_exp) if with_exp else None),
+            "rescue_cost": {
+                k: {"series": [c["rescue_cost"][k] for c in closes],
+                    "total": sum(c["rescue_cost"][k] for c in closes),
+                    "change_first_to_last": last["rescue_cost"][k] - first["rescue_cost"][k]}
+                for k in first["rescue_cost"]},
+            "row_decreases": sum(c["monotonicity"]["decreased"] for c in closes),
+            "unknown_comparisons": sum(c["monotonicity"]["unknown"] for c in closes),
+            "monotonicity": ("decreased" if "decreased" in statuses else
+                             "unknown" if "unknown" in statuses else "ok"),
+        },
+        "hosted_counter_check": counter_checks if counters is not None else None,
+        "note": ("Age = close - since. Zero-seal rows have panel=0 and no banked grades; "
+                 "the close record cannot tell dealt-and-unsealed from never-dealt. "
+                 "TTL is applied uniformly from the given or current params."),
+    }
+
+
+def _ea_index_local(epochs_res) -> dict:
+    if isinstance(epochs_res, dict) and "prev" in epochs_res and "curr" in epochs_res:
+        eps = [epochs_res.get("prev"), epochs_res.get("curr")]
+    elif isinstance(epochs_res, dict) and "epoch" in epochs_res and "epochs" not in epochs_res:
+        eps = [epochs_res]
+    elif isinstance(epochs_res, dict):
+        eps = epochs_res.get("epochs") or epochs_res.get("items") or []
+    elif isinstance(epochs_res, list):
+        eps = epochs_res
+    else:
+        eps = []
+    if not isinstance(eps, list):
+        raise ValueError("expected a list of close records")
+    by = {}
+    for e in eps:
+        if not isinstance(e, dict) or e.get("epoch") is None or isinstance(e.get("epoch"), bool):
+            raise ValueError("every close record needs an epoch")
+        try:
+            n = int(e["epoch"])
+        except (TypeError, ValueError):
+            raise ValueError("close epoch is not an integer") from None
+        if n in by:
+            raise ValueError(f"duplicate close E{n}")
+        by[n] = e if _ea_int(e["epoch"]) else dict(e, epoch=n)
+    return by
+
+
+def expiry_sweep_report(epochs_res, *, start: int = None, end: int = None, last: int = None,
+                        close: int = None, quorum: int = 4, ttl: int = 16, stalled_age: int = 4,
+                        counters=None) -> dict:
+    """Pure multi-close expiry audit over already loaded close records."""
+    try:
+        by = _ea_index_local(epochs_res)
+        if start is None or end is None:
+            if close is not None:
+                end = int(close)
+            else:
+                ready = [n for n, e in by.items() if isinstance(e.get("basis"), dict)
+                         and isinstance(e["basis"].get("settled"), list)]
+                if not ready:
+                    raise ValueError("no close record with basis.settled")
+                end = max(ready)
+            start = end - int(last) + 1
+        _ea_check_size(start, end)
+    except ValueError as ex:
+        return {"ok": False, "error": str(ex)}
+    return expiry_sweep_finish(start, end, lambda n: by.get(n), quorum=quorum, ttl=ttl,
+                               stalled_age=stalled_age, counters=counters)
+
+
+def _ea_pct(v) -> str:
+    return "n/a" if v is None else f"{v * 100:.1f}%"
+
+
+def expiry_sweep_line(c: dict) -> str:
+    t, rc, m, z = c["ttl_cohorts"], c["rescue_cost"], c["monotonicity"], c["zero_seal"]
+    top = f"E{t['dominant_since']}" if t["dominant_since"] is not None else "n/a"
+    d = c.get("rescue_cost_delta")
+    delta = f"({d['all_expired_seals']:+d})" if d else ""
+    return (f"expiry-audit E{c['close']}: expired={c['expired']} top_cohort={top} "
+            f"share={_ea_pct(t['dominant_share'])} at_ttl={_ea_pct(t['at_ttl_share'])} "
+            f"empty_jury={c['expired_empty_jury']} "
+            f"rescue(0,one-short)={rc['p0_one_short_seals']} rescue(all)={rc['all_expired_seals']}{delta} "
+            f"decreased={m['decreased']} unknown={m['unknown']} "
+            f"p0={z['panel_empty']}/{z['pending_total']}({_ea_pct(z['panel_empty_share'])}) "
+            f"p0g0={z['zero_grade_empty_panel']}({_ea_pct(z['zero_grade_empty_panel_share'])}) "
+            f"stalled(age>={z['stalled_age']})={z['stalled_total']}")
+
+
+def print_expiry_sweep(r: dict) -> None:
+    print(f"expiry-audit sweep E{r['start']}..E{r['end']}  quorum={r['quorum']}  ttl={r['ttl']}  version={r['version']}")
+    for c in r["closes"]:
+        print("  " + expiry_sweep_line(c))
+        t, d, m = c["ttl_cohorts"], c["nominal_due"], c["monotonicity"]
+        coh = " ".join(f"E{k}={v}" for k, v in t["by_since"].items()) or "none"
+        print(f"    expired by since: {coh}  unknown={t['unknown_cohort']} | nominal due={d['due']}: "
+              f"passed={d['passed']} failed={d['failed']} expired={d['expired']} "
+              f"still_pending={d['still_pending']} missing={d['missing']}")
+        a = m["aggregate"]
+        print(f"    carried rows {m['carried_rows']}: grades increased={m['increased']} unchanged={m['unchanged']} "
+              f"decreased={m['decreased']} unknown={m['unknown']} -> {m['status']} | "
+              f"whole-book banked grades {a['prev_banked_total']}->{a['curr_banked_total']} ({a['curr_minus_prev']:+d})")
+        for x in m["decreases"][:20]:
+            print(f"      DECREASED answer {x['answer']}: {x['before']} -> {x['after']}")
+        if len(m["decreases"]) > 20:
+            print(f"      ... {len(m['decreases']) - 20} more decreased rows (see --json)")
+
+    s = r["summary"]
+    tr = s["rescue_cost"]["all_expired_seals"]
+    p0 = s["rescue_cost"]["p0_one_short_seals"]
+    at = "n/a" if s["all_at_ttl"] is None else ("yes" if s["all_at_ttl"] else "no")
+    print(f"  ttl concentration: {s['single_cohort_closes']}/{s['closes_with_expiries']} closes with expiries "
+          f"came from a single cohort; all expiries at ttl: {at}")
+    print(f"  rescue_cost trend (all expired seals): {' -> '.join(map(str, tr['series']))} "
+          f"(total {tr['total']}, change {tr['change_first_to_last']:+d}); "
+          f"panel=0 one-short: {' -> '.join(map(str, p0['series']))}")
+    print(f"  per-row monotonicity: {s['monotonicity']} "
+          f"({s['row_decreases']} decreases, {s['unknown_comparisons']} unknown comparisons)")
+    if r.get("hosted_counter_check") is not None:
+        print("  saved aggregate counters (separate from per-row check):")
+        if not r["hosted_counter_check"]:
+            print("    no consecutive counter pairs in this sweep")
+        for h in r["hosted_counter_check"]:
+            print(f"    E{h['from_close']}->E{h['to_close']} {h['counter']} {h['before']}->{h['after']}: {h['classification']}")
+
+    z = r["closes"][-1]["zero_seal"]
+    print(f"  E{r['end']} zero-seal cohort watch (panel=0, grades_banked=0): {z['zero_grade_empty_panel']} rows; "
+          f"{z['stalled_total']} stalled at age >= {z['stalled_age']}; {z['due_next_close']} due next close")
+    for c in z["cohorts"]:
+        mark = "  STALLED" if c["age"] >= z["stalled_age"] else ""
+        print(f"    since E{c['since']}  age={c['age']}  expires=E{c['ttl_close']}  "
+              f"epochs_to_ttl={c['epochs_to_ttl']}  rows={c['count']}{mark}")
+    tiers = " ".join(f"{k}g={v}" for k, v in z["empty_panel_by_grades"].items()) or "none"
+    print(f"  E{r['end']} empty-panel rows by banked grades: {tiers}")
+    if z["unknown_panel"] or z["unknown_grades"] or z["unknown_age"]:
+        print(f"  unknown fields (not counted as zero): panel={z['unknown_panel']} "
+              f"grades={z['unknown_grades']} age={z['unknown_age']}")
+    print(f"  note: {r['note']}")
+
+
+def cmd_expiry_sweep(args: argparse.Namespace) -> None:
+    """Keyless multi-close sweep. Fetches each hash-verified close once and never writes or sends a key."""
+    def fail(msg):
+        print(json.dumps({"ok": False, "error": msg}, indent=2))
+        sys.exit(2)
+
+    try:
+        last, rng = args.last, args.range
+        if last is not None and not (1 <= last <= EXPIRY_SWEEP_MAX):
+            raise ValueError(f"--last must be between 1 and {EXPIRY_SWEEP_MAX}")
+        stalled_age = args.stalled_age if args.stalled_age is not None else 4
+        if stalled_age < 0:
+            raise ValueError("--stalled-age must be >= 0")
+        if args.quorum is not None and args.quorum < 1:
+            raise ValueError("--quorum must be >= 1")
+        if args.ttl is not None and args.ttl < 1:
+            raise ValueError("--ttl must be >= 1")
+        start = end = None
+        if rng:
+            if args.close is not None:
+                raise ValueError("use either --range or --close, not both")
+            start, end = parse_expiry_range(rng)
+            _ea_check_size(start, end)
+        elif args.close is not None:
+            end = args.close
+            start = end - last + 1
+            _ea_check_size(start, end)
+
+        pair = bool(args.prev_file or args.curr_file)
+        if pair and not (args.prev_file and args.curr_file):
+            raise ValueError("pass both --prev-file and --curr-file together")
+        if sum((bool(args.file), pair, bool(args.files))) > 1:
+            raise ValueError("use only one of --file, --files, or --prev-file/--curr-file")
+        offline = bool(args.file or pair or args.files)
+
+        def read_json(p):
+            return json.loads(pathlib.Path(p).expanduser().read_text(encoding="utf-8"))
+
+        counters = _ea_counter_entries(read_json(args.counter_file)) if args.counter_file else None
+        params = {}
+        if not offline and (args.quorum is None or args.ttl is None):
+            try:
+                got = api_call("GET", "/api/params", need_key=False, timeout=30, retries=1)
+                params = got if isinstance(got, dict) else {}
+            except Exception:
+                params = {}
+        quorum = int(args.quorum if args.quorum is not None else (params.get("grade_quorum", 4) or 4))
+        ttl = int(args.ttl if args.ttl is not None else (params.get("pending_ttl_epochs", 16) or 16))
+        opts = dict(quorum=quorum, ttl=ttl, stalled_age=stalled_age, counters=counters)
+
+        if offline:
+            if args.file:
+                data = read_json(args.file)
+            elif pair:
+                data = {"prev": read_json(args.prev_file), "curr": read_json(args.curr_file)}
+            else:
+                merged = {}
+                for p in args.files:
+                    for n, e in _ea_index_local(read_json(p)).items():
+                        if n in merged:
+                            raise ValueError(f"duplicate close E{n}")
+                        merged[n] = _ea_compact(e)
+                data = list(merged.values())
+            res = expiry_sweep_report(data, start=start, end=end, last=last, close=args.close, **opts)
+        else:
+            idx = api_call("GET", "/api/epochs", need_key=False, timeout=args.timeout, retries=2)
+            if is_epochs_index(idx):
+                ents = {int(e["n"]): e for e in idx["epochs"] if isinstance(e, dict)}
+                if not ents:
+                    raise ValueError("the /api/epochs index is empty")
+                if end is None:
+                    end = max(ents)
+                    start = end - last + 1
+                _ea_check_size(start, end)
+                missing = [n for n in range(start - 1, end + 1) if n not in ents]
+                if missing:
+                    raise ValueError("missing closes in /api/epochs index: " + ", ".join(f"E{n}" for n in missing))
+
+                def load(n):
+                    return _ea_compact(fetch_epoch_body(n, ents[n].get("sha256"),
+                                                        timeout=max(60, int(args.timeout or 0))))
+                res = expiry_sweep_finish(start, end, load, **opts)
+            else:
+                res = expiry_sweep_report(idx, start=start, end=end, last=last, close=args.close, **opts)
+    except (ValueError, OSError) as ex:
+        fail(redact(str(ex)))
+        return
+    except PoaHTTPError as ex:
+        fail(str(ex))
+        return
+
+    if not res.get("ok"):
+        fail(res.get("error"))
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif args.line:
+        for c in res["closes"]:
+            print(expiry_sweep_line(c))
+    else:
+        print_expiry_sweep(res)
+
+
 def cmd_expiry_audit(args: argparse.Namespace) -> None:
     """Keyless, read-only post-close expiry forensics (E<N-1> basis.pending -> E<N> basis.settled). Never writes or sends a key."""
+    if getattr(args, "last", None) is not None or getattr(args, "range", None):
+        cmd_expiry_sweep(args)
+        return
+    if any(getattr(args, k, None) not in (None, "", []) for k in ("files", "stalled_age", "counter_file")):
+        print(json.dumps({"ok": False, "error": "--files, --stalled-age and --counter-file need --last or --range"}, indent=2))
+        sys.exit(2)
     quorum = args.quorum
     ttl = args.ttl
     offline = bool(args.file or (args.prev_file and args.curr_file))
@@ -16242,6 +16785,12 @@ def main() -> None:
     p_ea.add_argument("--ttl", type=int, default=None, help="Override pending_ttl_epochs (default: from /api/params, fallback 16)")
     p_ea.add_argument("--closes", type=int, default=2, help="How many newest close bodies to fetch (default 2; raise for an older --close)")
     p_ea.add_argument("--file", default="", help="Offline JSON file containing /api/epochs response, list of closes, or {prev, curr}")
+    ea_sweep = p_ea.add_mutually_exclusive_group()
+    ea_sweep.add_argument("--last", type=int, default=None, metavar="K", help="Sweep the newest K closes (or K closes ending at --close): TTL-cohort concentration, rescue_cost trend, per-row grades_banked monotonicity and pre-TTL zero-seal cohorts")
+    ea_sweep.add_argument("--range", default="", metavar="START..END", help="Sweep an inclusive close range, for example 262..265 or E262..E265")
+    p_ea.add_argument("--stalled-age", type=int, default=None, help="Sweep only: age in closes from which a panel=0, grades=0 row is marked stalled (default 4)")
+    p_ea.add_argument("--files", nargs="+", default=None, metavar="FILE", help="Sweep only: several offline close JSON files")
+    p_ea.add_argument("--counter-file", default="", help='Sweep only: saved aggregate counters, JSON list of {"epoch": N, "grades_banked": C}, reported separately from per-row decreases')
     p_ea.add_argument("--prev-file", default="", help="Offline JSON file for prior close E<N-1> (pair with --curr-file)")
     p_ea.add_argument("--curr-file", default="", help="Offline JSON file for target close E<N> (pair with --prev-file)")
     p_ea.add_argument("--json", action="store_true", help="JSON output")

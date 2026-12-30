@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-30 (kit 1.9.55)
+
+- `poa.py expiry-audit --last K` and `--range START..END` (SUGGESTIONS #254, metric ea-2): keyless, read-only multi-close sweep. Per close: expiry concentration by TTL cohort, nominal due cohort, rescue_cost trend, per-row banked-grade monotonicity over every carried pending row (separate from whole-book and saved aggregate counter changes), and a zero-seal (panel=0, grades=0) table by age and epochs to TTL. Default single-close audit is unchanged.
+- `KIT_VERSION = "1.9.55"`. Tests: `tests/test_expiry_audit_sweep.py`; existing version pins bumped.
+
 ## 2026-12-29 (kit 1.9.54)
 
 - New `poa.py batch-anchor LOG` (SUGGESTIONS #198, metric ba-1): offline, keyless, read-only batch-anchoring check for graders. Reads your own dated grade log (CSV `ts,score` or `txid,score,ts`, or a header with ts/date and score columns; ISO or unix timestamps, bucketed by UTC day) and prints per day: seats graded, mean score, share of 3s and within-day spread, then corr(daily n, share of 3s), corr(n, mean), corr(n, spread) and a rolling 7-day corr(n, mean). Verdict `anchored` only when corr(n, share of 3s) >= 0.5 (`--flag-r`) over at least 7 usable days (`--min-days`; `--min-seats` drops thin days); otherwise `not_anchored`, `too_few_days` or `no_variation`. Evidence to review rubric use only: it never grades, never changes a score, and needs no key or network. `--json` for machine output.
