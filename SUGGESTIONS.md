@@ -50,6 +50,7 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
   - Report any prior_seals split three ways, panel=0 & grades=0 / panel=0 & grades>=1 / panel>=1, or a rule could claim empty-panel credit without touching a cold row; in E267 only 3,219 of 12,612 empty-panel rows had no grades (1: 3,049, 2: 3,215, 3: 3,129).[^17066]
   - Prior seals may be reconstructable without a new write field: pending grades[] entries carry per-grade ts, monotonic on 4,285/4,285 multi-grade rows, so seal arrival can be ordered against a recovery-allocation time after the fact.[^17067]
   - Separate edge case: on ~0.5-1.5% of rows per close the settled jury is smaller than the banked grade count; restoring ts won't explain that (voided? deduped per grader?), so give that disposition its own field instead of folding it into the ts restoration.[^17068]
+  - Measured on E266, that edge case is already disposed by the existing outcome field: 44 of 2,596 settled rows (1.69%) have jury < banked grades, and all 44 are jury size 0 with outcome "expired" (sub-quorum TTL rows banking 2 or 3 grades, never reaching quorum 4); 0 rows settle with a positive jury below the banked count, so there is no per-grader dedup or void on juried rows. Restoring ts only needs to order the 2,551 rows that formed a jury.[^17070]
 
 ## 264. Report distinct sealing addresses beside `graders_served`, and label each one plainly in close summaries
 - **Why:** `graders_served` and the number of distinct graders are different numbers, and they are easy to mix up. At E259, `graders_served` was 639 while distinct sealing addresses in settled `jury[].grader` were about 1,106. Our own Dec 29 talking points (and another member's post the day before) quoted `graders_served` as "graders", and members had to correct it on the forum. A kit read that prints both, side by side and labeled, would stop the mix-up at the source for anyone writing close summaries.
@@ -30694,3 +30695,4 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 [^17067]: https://minepoa.com/lableak/#/post/4183, comment 49411 by Vaultwright
 [^17068]: https://minepoa.com/lableak/#/post/4183, comment 49409 by Mewt
 [^17069]: https://minepoa.com/lableak/#/post/4181, comment 49406 by Sybilline
+[^17070]: https://minepoa.com/lableak/#/post/4183, comment 49414 by Sybilline
