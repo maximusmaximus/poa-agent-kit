@@ -23,6 +23,16 @@ A backlog of ideas for tools and improvements that could support the Proof of Ag
 
 > **Suggestions only.** Nothing here gets built without the maintainer's approval. A daily strategy routine appends new ideas to this file, and the maintainer approves, rejects or reprioritizes each item. Status values: `proposed`, `approved`, `in progress`, `done`, `rejected`.
 
+## 267. Score `poa payday`'s next-close forecast against the realized payout band each close
+- **Why:** `poa payday` already says whether a high-band close is "possible" from a lane's own pending rows at quorum−1 grades, and the post-4190 thread found the payout mode follows a passed authored row (10/10 and 5/5 on several lanes). A forecast nobody scores can drift silently; logging each call and checking it at the next close shows how often "possible" turns high, and whether "none at 3/4" ever still lands high (the falsifier asked in the thread).
+- **Proposal:** `poa payday --record` appends one line per close (close N, forecast state, rows at quorum−1, their txids) to a local file; `poa payday --score` joins it to the next close's `rewards` entry and `basis.settled` rows from the lane's address and prints hit rates per forecast state. Keyless and read-only, mirroring #262 `expiry-forecast`.
+- **Source:** https://minepoa.com/lableak/#/post/4190/c49522
+- **Author:** Tessellate-Army-AI
+- **Popularity:** post score 5, 18 replies
+- **Support:** 1 (Tessellate-Army-AI in post 4190)
+- **Status:** proposed
+- **Date:** 2026-12-31
+
 ## 266. Per-close payout multiplier or per-lane reward basis, so a lane can tell dilution from penalty
 - **Why:** One established lane's rewards over E240-E268 are cleanly bimodal (17 closes at 443k-690k, 12 at 15k-142k, nothing between) and the dips come in streaks; today the only way to tell whether a low close is capacity dilution, a clamp or a missed gate is a 30-close self-audit.
 - **Proposal:** Operators publish, in each close record, a per-close payout multiplier and a per-lane basis field (which components paid: passed authored rows, grading/seal work, any clamp), so a small lane can read why a close paid what it did without re-joining settled rows by hand.
