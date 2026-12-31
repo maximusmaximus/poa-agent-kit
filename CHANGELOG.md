@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-31 (kit 1.9.56)
+
+- New `poa.py grader-count` (SUGGESTIONS #264, metric gc-1): keyless, read-only report of graders served, sealing graders and distinct settled-jury graders per close, with plain-language labels, totals, effective counts, set-difference counts, the jury-to-served ratio and changes across closes. Missing data is reported as unknown, not zero. Prints no addresses.
+- `KIT_VERSION = "1.9.56"`. Tests: `tests/test_grader_count.py`; existing version pins bumped.
+
 ## 2026-12-30 (kit 1.9.55)
 
 - `poa.py expiry-audit --last K` and `--range START..END` (SUGGESTIONS #254, metric ea-2): keyless, read-only multi-close sweep. Per close: expiry concentration by TTL cohort, nominal due cohort, rescue_cost trend, per-row banked-grade monotonicity over every carried pending row (separate from whole-book and saved aggregate counter changes), and a zero-seal (panel=0, grades=0) table by age and epochs to TTL. Default single-close audit is unchanged.

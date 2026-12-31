@@ -42,7 +42,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.55"
+KIT_VERSION = "1.9.56"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 
 # Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
@@ -6681,6 +6681,290 @@ def cmd_expiry_sweep(args: argparse.Namespace) -> None:
             print(expiry_sweep_line(c))
     else:
         print_expiry_sweep(res)
+
+
+# ---------------------------------------------------------------------------
+# grader-count: labeled grader populations per close (SUGGESTIONS #264; keyless, read-only)
+# ---------------------------------------------------------------------------
+GRADER_COUNT_VERSION = "gc-1"
+GRADER_COUNT_MAX = 30
+GRADER_COUNT_LABELS = {
+    "graders_served": "Graders served: addresses dealt grading seats at this close (basis.graders_served entries).",
+    "seal_load": "Sealing graders: addresses that sealed at least one grade at this close (basis.seal_load above 0).",
+    "settled_jury": ("Settled-jury graders: distinct addresses in the juries of answers settled at this close "
+                     "(basis.settled jury[].grader); their grades may have been sealed earlier."),
+    "jury_to_served": "Ratio: settled-jury graders divided by graders served; the two groups overlap only partly.",
+}
+
+
+def _gc_count(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def _gc_neff(values) -> float | None:
+    total = sum(values)
+    sq = sum(v * v for v in values)
+    return round(total * total / sq, 1) if sq else None
+
+
+def _gc_metrics(weights: dict, distinct: int = None) -> dict:
+    return {
+        "distinct": len(weights) if distinct is None else distinct,
+        "total": sum(weights.values()),
+        "n_eff": _gc_neff(list(weights.values())),
+    }
+
+
+def grader_count_close(rec: dict) -> dict:
+    """Reduce one close record to aggregate counts. Never returns an address."""
+    n = rec["epoch"]
+    b = rec.get("basis") if isinstance(rec.get("basis"), dict) else {}
+    warnings = []
+    sets = {}
+    out = {"close": n}
+
+    for key in ("graders_served", "seal_load"):
+        v = b.get(key)
+        sets[key] = None
+        unknown = {"distinct": None, "total": None, "n_eff": None}
+        if not isinstance(v, dict) or any(not isinstance(a, str) or not a for a in v):
+            warnings.append(f"basis.{key} is missing or not a per-address map; reported as unknown")
+            out[key] = unknown
+            continue
+        valid = all(_gc_count(x) for x in v.values())
+        if key == "graders_served":
+            sets[key] = set(v)
+            if valid:
+                out[key] = _gc_metrics(v)
+            else:
+                warnings.append("basis.graders_served has invalid counts; addresses counted, totals unknown")
+                out[key] = {"distinct": len(v), "total": None, "n_eff": None}
+        else:
+            if valid:
+                active = {a: x for a, x in v.items() if x > 0}
+                sets[key] = set(active)
+                out[key] = _gc_metrics(active)
+            else:
+                warnings.append("basis.seal_load has invalid counts; reported as unknown")
+                out[key] = unknown
+
+    settled = b.get("settled")
+    jury = {}
+    bad = 0
+    if isinstance(settled, list):
+        for row in settled:
+            j = row.get("jury") if isinstance(row, dict) else None
+            if not isinstance(j, list):
+                bad += 1
+                continue
+            for seat in j:
+                g = seat.get("grader") if isinstance(seat, dict) else None
+                if not isinstance(g, str) or not g:
+                    bad += 1
+                    continue
+                jury[g] = jury.get(g, 0) + 1
+    if not isinstance(settled, list) or bad:
+        if not isinstance(settled, list):
+            warnings.append("basis.settled is missing or not a list; settled-jury graders reported as unknown")
+        else:
+            warnings.append(f"basis.settled has {bad} row(s) or jury seat(s) without usable jury data; "
+                            "settled-jury graders reported as unknown")
+        out["settled_jury"] = {"distinct": None, "total": None, "n_eff": None}
+        sets["settled_jury"] = None
+    else:
+        out["settled_jury"] = _gc_metrics(jury)
+        sets["settled_jury"] = set(jury)
+
+    served = out["graders_served"]["distinct"]
+    jurors = out["settled_jury"]["distinct"]
+    out["jury_to_served"] = round(jurors / served, 4) if served and jurors is not None else None
+
+    def diff(a, c):
+        if sets[a] is None or sets[c] is None:
+            return None
+        return len(sets[a] - sets[c])
+
+    out["differences"] = {
+        "jury_not_served": diff("settled_jury", "graders_served"),
+        "served_not_jury": diff("graders_served", "settled_jury"),
+        "jury_not_seal_load": diff("settled_jury", "seal_load"),
+        "seal_load_not_jury": diff("seal_load", "settled_jury"),
+    }
+    out["warnings"] = warnings
+    return out
+
+
+def grader_count_report(closes: list) -> dict:
+    rows = []
+    prev = None
+    for c in closes:
+        c = dict(c)
+        change = None
+        if prev is not None and c["close"] == prev["close"] + 1:
+            change = {}
+            for k in ("graders_served", "seal_load", "settled_jury"):
+                a, b = prev[k]["distinct"], c[k]["distinct"]
+                change[k] = b - a if a is not None and b is not None else None
+        c["change_from_previous"] = change
+        rows.append(c)
+        prev = c
+    trend = None
+    if len(rows) > 1:
+        first, last = rows[0], rows[-1]
+        trend = {"from_close": first["close"], "to_close": last["close"]}
+        for k in ("graders_served", "seal_load", "settled_jury"):
+            a, b = first[k]["distinct"], last[k]["distinct"]
+            trend[k] = b - a if a is not None and b is not None else None
+        a, b = first["jury_to_served"], last["jury_to_served"]
+        trend["jury_to_served"] = round(b - a, 4) if a is not None and b is not None else None
+    return {"ok": True, "version": GRADER_COUNT_VERSION, "labels": dict(GRADER_COUNT_LABELS),
+            "closes": rows, "trend": trend}
+
+
+def _gc_show(v) -> str:
+    return "?" if v is None else str(v)
+
+
+def _gc_ratio(v) -> str:
+    return "?" if v is None else f"{v:.2f}"
+
+
+def grader_count_line(c: dict) -> str:
+    return (f"grader-count E{c['close']}: graders_served={_gc_show(c['graders_served']['distinct'])} "
+            f"sealing_graders={_gc_show(c['seal_load']['distinct'])} "
+            f"settled_jury_graders={_gc_show(c['settled_jury']['distinct'])} "
+            f"jury_to_served={_gc_ratio(c['jury_to_served'])}")
+
+
+def print_grader_count(r: dict) -> None:
+    rows = r["closes"]
+
+    def cell(c, k):
+        m = c[k]
+        return (f"{_gc_show(m['distinct'])} (total {_gc_show(m['total'])}, "
+                f"n_eff {_gc_show(m['n_eff'])})")
+
+    if len(rows) == 1:
+        c = rows[0]
+        print(f"grader-count E{c['close']}  version={r['version']}")
+        for k in ("graders_served", "seal_load", "settled_jury"):
+            print(f"  {k}: {cell(c, k)}")
+            print(f"    {r['labels'][k]}")
+        print(f"  jury_to_served: {_gc_ratio(c['jury_to_served'])}")
+        print(f"    {r['labels']['jury_to_served']}")
+    else:
+        print(f"grader-count E{rows[0]['close']}..E{rows[-1]['close']}  version={r['version']}")
+        print("close     graders_served  sealing_graders  settled_jury_graders  jury_to_served")
+        for c in rows:
+            print(f"E{c['close']:<8} {_gc_show(c['graders_served']['distinct']):>14}  "
+                  f"{_gc_show(c['seal_load']['distinct']):>15}  "
+                  f"{_gc_show(c['settled_jury']['distinct']):>20}  {_gc_ratio(c['jury_to_served']):>14}")
+        t = r["trend"]
+
+        def delta(v):
+            return "?" if v is None else f"{v:+}"
+
+        print(f"change E{t['from_close']} -> E{t['to_close']}: graders_served {delta(t['graders_served'])}, "
+              f"sealing_graders {delta(t['seal_load'])}, settled_jury_graders {delta(t['settled_jury'])}, "
+              f"jury_to_served {delta(t['jury_to_served'])}")
+        print("Labels:")
+        for k in ("graders_served", "seal_load", "settled_jury", "jury_to_served"):
+            print(f"  - {r['labels'][k]}")
+    for c in rows:
+        d = c["differences"]
+        print(f"E{c['close']} differences: settled-jury graders not served {_gc_show(d['jury_not_served'])}; "
+              f"served graders not in a settled jury {_gc_show(d['served_not_jury'])}; "
+              f"settled-jury graders without seal_load {_gc_show(d['jury_not_seal_load'])}; "
+              f"sealing graders not in a settled jury {_gc_show(d['seal_load_not_jury'])}")
+        for w in c["warnings"]:
+            print(f"  warning: {w}")
+    print("These are different populations; name the field when quoting a number. ? = unknown or undefined.")
+
+
+def cmd_grader_count(args: argparse.Namespace) -> None:
+    """Keyless, read-only grader populations. Never loads or sends a key."""
+    def fail(msg):
+        print(json.dumps({"ok": False, "error": msg}, indent=2))
+        sys.exit(2)
+
+    try:
+        files = args.file or []
+        if args.timeout < 1:
+            raise ValueError("--timeout must be >= 1")
+        if args.last is not None and not (1 <= args.last <= GRADER_COUNT_MAX):
+            raise ValueError(f"--last must be between 1 and {GRADER_COUNT_MAX}")
+        if args.close is not None and args.close < 0:
+            raise ValueError("--close must be >= 0")
+        if args.range is not None:
+            first, last = parse_expiry_range(args.range)
+            if last - first + 1 > GRADER_COUNT_MAX:
+                raise ValueError(f"grader-count is limited to {GRADER_COUNT_MAX} closes per run")
+
+        indexed = False
+        by = {}
+        if files:
+            for p in files:
+                data = json.loads(pathlib.Path(p).expanduser().read_text(encoding="utf-8"))
+                part = _ea_index_local(data)
+                for n, e in part.items():
+                    if n in by:
+                        raise ValueError(f"duplicate close E{n}")
+                    by[n] = e
+        else:
+            idx = api_call("GET", "/api/epochs", need_key=False, timeout=args.timeout, retries=2)
+            if is_epochs_index(idx):
+                indexed = True
+                for e in idx["epochs"]:
+                    if not isinstance(e, dict) or not _gc_count(e.get("n")):
+                        raise ValueError("invalid entry in /api/epochs index")
+                    if e["n"] in by:
+                        raise ValueError(f"duplicate close E{e['n']} in /api/epochs index")
+                    by[e["n"]] = e
+            else:
+                if isinstance(idx, dict) and "epoch" not in idx and not (idx.get("epochs") or idx.get("items")):
+                    raise ValueError("no close records in /api/epochs")
+                by = _ea_index_local(idx)
+        if not by:
+            raise ValueError("no close records found")
+
+        if args.range is not None:
+            start, end = parse_expiry_range(args.range)
+        elif args.close is not None:
+            start = end = args.close
+        else:
+            end = max(by)
+            start = end - (args.last or 1) + 1
+        if start < 0:
+            raise ValueError("close numbers must be >= 0")
+        if end - start + 1 > GRADER_COUNT_MAX:
+            raise ValueError(f"grader-count is limited to {GRADER_COUNT_MAX} closes per run")
+        missing = [n for n in range(start, end + 1) if n not in by]
+        if missing:
+            raise ValueError("missing closes: " + ", ".join(f"E{n}" for n in missing))
+
+        closes = []
+        for n in range(start, end + 1):
+            if indexed:
+                rec = fetch_epoch_body(n, by[n].get("sha256"), timeout=max(60, args.timeout))
+            else:
+                rec = by.pop(n)
+            closes.append(grader_count_close(rec))
+            del rec
+        res = grader_count_report(closes)
+    except (ValueError, OSError, urllib.error.URLError) as ex:
+        fail(redact(str(ex)))
+        return
+    except PoaHTTPError as ex:
+        fail(str(ex))
+        return
+
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif args.line:
+        for c in res["closes"]:
+            print(grader_count_line(c))
+    else:
+        print_grader_count(res)
 
 
 def cmd_expiry_audit(args: argparse.Namespace) -> None:
@@ -16796,6 +17080,16 @@ def main() -> None:
     p_ea.add_argument("--json", action="store_true", help="JSON output")
     p_ea.add_argument("--line", action="store_true", help="One-line summary")
     p_ea.add_argument("--timeout", type=int, default=90, help="Timeout for the large /api/epochs read (default 90s)")
+    p_gc = sub.add_parser("grader-count", help="Keyless, read-only: graders served, sealing graders and distinct settled-jury graders per close, each plainly labeled (SUGGESTIONS #264). Never grades or votes")
+    gc_sel = p_gc.add_mutually_exclusive_group()
+    gc_sel.add_argument("--close", type=int, default=None, help="Close E<N> number (default: newest close)")
+    gc_sel.add_argument("--last", type=int, default=None, metavar="K", help="The newest K closes (1-30)")
+    gc_sel.add_argument("--range", default=None, metavar="START..END", help="Inclusive close range, for example 262..265 or E262..E265")
+    p_gc.add_argument("--file", nargs="+", default=None, metavar="FILE", help="Offline JSON file(s): one close, a list of closes, or an /api/epochs response body")
+    gc_out = p_gc.add_mutually_exclusive_group()
+    gc_out.add_argument("--json", action="store_true", help="JSON output")
+    gc_out.add_argument("--line", action="store_true", help="One labeled line per close")
+    p_gc.add_argument("--timeout", type=int, default=90, help="Timeout for public reads (default 90s)")
     p_cp = sub.add_parser("close-parity", help="Keyless, read-only jury-size parity audit: fail rate by jury size (4, 5, 6, 7+) with the ceil(n/2) pass bar and odd/even ratio, the pivotal three-grade exactly-two stock and its realization at the next close, and the top seal_load lane's alignment vs the ex-lane baseline with an independence residual (SUGGESTIONS #257). Never grades or votes")
     p_cp.add_argument("--close", type=int, default=None, help="Newest close to audit (default: newest with basis.settled)")
     p_cp.add_argument("--last", type=int, default=1, help="Sweep the newest K closes (default 1)")
@@ -17383,6 +17677,8 @@ def main() -> None:
             cmd_expiry_radar(args)
         elif args.command == "expiry-audit":
             cmd_expiry_audit(args)
+        elif args.command == "grader-count":
+            cmd_grader_count(args)
         elif args.command == "close-parity":
             cmd_close_parity(args)
         elif args.command == "ornament-check":

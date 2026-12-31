@@ -136,7 +136,7 @@ class TestExpirySweep(unittest.TestCase):
         return poa.expiry_sweep_report(self.data if data is None else data, **kw)
 
     def test_versions(self):
-        self.assertEqual(poa.KIT_VERSION, "1.9.55")
+        self.assertEqual(poa.KIT_VERSION, "1.9.56")
         self.assertEqual(poa.EXPIRY_SWEEP_VERSION, "ea-2")
         self.assertEqual(poa.EXPIRY_AUDIT_VERSION, "ea-1")
 

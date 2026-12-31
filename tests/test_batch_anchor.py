@@ -110,7 +110,7 @@ class BatchAnchorTests(unittest.TestCase):
         self.assertFalse(json.loads(out.getvalue())["ok"])
 
     def test_version(self):
-        self.assertEqual(poa.KIT_VERSION, "1.9.55")
+        self.assertEqual(poa.KIT_VERSION, "1.9.56")
 
 
 if __name__ == "__main__":

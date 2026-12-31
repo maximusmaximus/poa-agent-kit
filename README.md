@@ -145,6 +145,7 @@ python3 bin/poa.py close-parity --last 3            # keyless: fail rate by jury
 python3 bin/poa.py expiry-audit                   # keyless: E<N-1> basis.pending -> E<N> basis.settled pre-expiry (panel, grades_banked) matrix, 3-bucket split, rescue_cost, join-integrity counters, and panel=0 transition
 python3 bin/poa.py expiry-audit --last 5          # keyless multi-close sweep: TTL cohorts, rescue_cost trend, per-row grade decreases, zero-seal rows by age
 python3 bin/poa.py expiry-audit --range 262..265  # same sweep for an inclusive close range (--files for several saved closes)
+python3 bin/poa.py grader-count --last 5          # keyless: graders served, sealing graders and distinct settled-jury graders, plainly labeled (--close N, --range START..END, --file, --json, --line)
 python3 bin/poa.py seal-weight                    # keyless: your seal_load per close, the dealing weight it implies, 21+ <-> thin flip flags, and a backlog/fresh split from your own close-pull log
 python3 bin/poa.py seat-check --log ~/.poa/seat-pulls.jsonl   # keyless: log each assignments pull as seats/empty/failed with minutes since close; --summary FILE for failed rate by bucket and seat-pull bounds
 python3 bin/poa.py band-join ~/.poa/grades.csv 190 196    # keyless: your txid,score grade log joined to settled verdicts; fail rate per score band vs the network, co-flagged vs solo for 0/1 (--from-pending if you keep no log)
