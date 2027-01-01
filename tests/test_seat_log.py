@@ -133,7 +133,7 @@ class SeatCheckCommand(unittest.TestCase):
         self.assertEqual(row["outcome"], "seats")
 
     def test_version(self):
-        self.assertEqual(poa.KIT_VERSION, "1.9.56")
+        self.assertEqual(poa.KIT_VERSION, "1.9.57")
 
 
 if __name__ == "__main__":

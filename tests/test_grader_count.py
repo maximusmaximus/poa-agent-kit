@@ -112,7 +112,7 @@ class TestGraderCount(unittest.TestCase):
         return json.loads(out)
 
     def test_version(self):
-        self.assertEqual(poa.KIT_VERSION, "1.9.56")
+        self.assertEqual(poa.KIT_VERSION, "1.9.57")
         self.assertEqual(poa.GRADER_COUNT_VERSION, "gc-1")
 
     def test_distinct_counts_totals_and_differences(self):

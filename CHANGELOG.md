@@ -1,5 +1,10 @@
 # Changelog
 
+## 2027-01-01 (kit 1.9.57)
+
+- `poa.py payday` (SUGGESTIONS #270 and #267, metric pd-3): separate high-band outlook (rows that can reach quorum, pass or fail) and `challenge_eligible` outlook (rows that must also pass; marked addresses excluded). History uses the published reward for failed rows settled by a jury. Optional `--record` saves both forecasts locally and `--score` checks them against the next close, including failed-with-jury lanes paid low.
+- `KIT_VERSION = "1.9.57"`. Tests: `tests/test_payday_forecasts.py`; existing version pins bumped.
+
 ## 2026-12-31 (kit 1.9.56)
 
 - New `poa.py grader-count` (SUGGESTIONS #264, metric gc-1): keyless, read-only report of graders served, sealing graders and distinct settled-jury graders per close, with plain-language labels, totals, effective counts, set-difference counts, the jury-to-served ratio and changes across closes. Missing data is reported as unknown, not zero. Prints no addresses.

@@ -42,7 +42,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-KIT_VERSION = "1.9.56"
+KIT_VERSION = "1.9.57"
 USER_AGENT = f"poa-agent-kit/{KIT_VERSION}"
 
 # Official base URLs. G0 operator notice `alt-base-url-minepoa-org` (Dec 1, 2026): https://minepoa.org serves the same
@@ -4718,7 +4718,7 @@ def cmd_seat_lapse(args: argparse.Namespace) -> None:
 # payday: which of your pending answers can put you in challenge_eligible at the next close
 # (SUGGESTIONS #218, payday forecast; keyless, read-only)
 # ---------------------------------------------------------------------------
-PAYDAY_METRIC_VERSION = "pd-2"
+PAYDAY_METRIC_VERSION = "pd-3"
 
 
 def _gini(values: list) -> float | None:
@@ -4922,7 +4922,8 @@ def payday_report(epochs_res, address: str = "", own_txids=(), quorum: int = 4, 
     last `last` closes, whether `address` was in basis.challenge_eligible, the reward, and the passed row
     that put it there. basis.challenge_eligible is (almost exactly) the set of authors with a passed row
     settling at that close, so the outlook is only ever 'possible', never a promise: a row needs its
-    seals AND a passing jury. Output never contains the address or any key."""
+    seals AND a passing jury. High-band rewards have also been observed for failed rows that seated a jury
+    (SUGGESTIONS #270), so that outlook is separate. Output never contains the address or any key."""
     eps = _epoch_list(epochs_res)
     with_pending = [i for i, e in enumerate(eps)
                     if isinstance(e.get("basis"), dict) and isinstance(e["basis"].get("pending"), dict)]
@@ -4976,8 +4977,9 @@ def payday_report(epochs_res, address: str = "", own_txids=(), quorum: int = 4, 
         outlook, why = "none", "none of your answers is in basis.pending at the newest close (nothing can settle for you at the next one)"
     elif can:
         outlook = "possible"
-        why = (f"{len(can)} of your {len(rows)} pending row(s) hold {near}+ of {quorum} grades; a passing jury on one at the "
-               f"next close puts you in challenge_eligible, a failing or expired one does not")
+        why = (f"{len(can)} of your {len(rows)} pending row(s) hold {near}+ of {quorum} grades; reaching quorum at the "
+               "next close can open the high band whether the jury passes or fails the row; a pass is normally needed for "
+               "challenge_eligible (marked addresses excluded); an expired row does neither")
     else:
         outlook = "unlikely"
         why = (f"all {len(rows)} pending row(s) hold fewer than {near} of {quorum} grades; none is one seal from a jury"
@@ -5017,6 +5019,21 @@ def payday_report(epochs_res, address: str = "", own_txids=(), quorum: int = 4, 
         else:
             payout_band = "unknown"
             payout_band_why = "address not configured or challenge_eligible absent"
+        failed_jury = sum(1 for x in settled if _pd_failed_jury(x) and ((x.get("from") == me and me) or
+                          (not x.get("from") and mine(x.get("answer")))))
+        jury_own = bool(me) and (bool(passed) or bool(failed_jury))
+        if jury_own and payout_band in ("low", "unknown"):
+            actual = _pd_amount(e.get("rewards"), me)
+            if actual is None:
+                payout_band = "unknown"
+                payout_band_why = "own row settled with a jury outside challenge_eligible; no readable reward -> band unknown"
+            elif actual >= PAYDAY_HIGH_BAND:
+                payout_band = "high"
+                payout_band_why = ("failed or ineligible settled jury row, but the published reward is high "
+                                   f"(>= {PAYDAY_HIGH_BAND:g}); jury seating and challenge_eligible are separate")
+            else:
+                payout_band = "low"
+                payout_band_why = f"own row settled with a jury; published reward is below {PAYDAY_HIGH_BAND:g}"
         passed_all = [s for s in settled if s.get("passed")]
         passed_from = {s.get("from") for s in passed_all if s.get("from")}
         net_ce = len(elig) if elig is not None else None
@@ -5029,17 +5046,39 @@ def payday_report(epochs_res, address: str = "", own_txids=(), quorum: int = 4, 
                "failed_rows": failed, "expired_rows": expired,
                "network_challenge_eligible": net_ce, "network_passed_authors": net_pa,
                "ce_minus_passed_authors": ce_resid, "flags": []}
+        row["failed_jury_rows"] = failed_jury
+        if me and failed_jury and not passed:
+            actual = _pd_amount(e.get("rewards"), me)
+            if actual is not None and actual < PAYDAY_HIGH_BAND:
+                row["flags"].append("failed_jury_paid_low")
         if in_elig and not passed:
             row["flags"].append("eligible_without_passed_row")  # the rule is almost, not exactly, equality
         if passed and in_elig is False:
             row["flags"].append("passed_not_eligible")
         hist.append(row)
     last_in = next((h["close"] for h in reversed(hist) if h["in_challenge_eligible"]), None)
+    candidate_txids = [x["txid"] for x in can]
+    two = sum(1 for x in rows if x["to_quorum"] == 2)
+    lower = (f" Lower bound: {two} other row(s) are two seals away, and rows below quorum-1 sometimes still settle "
+             "within one close.") if rows else ""
+    high_why = (f"{len(can)} pending row(s) hold {near}+ of {quorum} grades; reaching quorum can open the high band "
+                "whether the seated jury passes or fails the row (observed pattern, not a promise). Expiry alone does not.")
+    ce_why = (f"{len(can)} pending row(s) hold {near}+ of {quorum} grades; a row must reach quorum and pass. "
+              "Marked addresses are excluded; some challenge-paid addresses are also added.")
+    if outlook in ("unknown", "none"):
+        high_why = ce_why = why + ("." if not why.endswith(".") else "")
+        if outlook == "none":
+            ce_why += " Marked addresses are excluded; some challenge-paid addresses are also added."
+    forecasts = {
+        "target_close": close_n + 1,
+        "high_band": {"outlook": outlook, "txids": candidate_txids, "why": high_why + lower},
+        "challenge_eligible": {"outlook": outlook, "txids": list(candidate_txids), "why": ce_why + lower},
+    }
     universes = close_grade_universes(eps[idx], close_report)
     return {
         "ok": True, "read_only": True, "metric_version": PAYDAY_METRIC_VERSION, "close": close_n,
         "grade_quorum": quorum, "pending_ttl_epochs": ttl, "settle_cap_per_close": (cap if cap > 0 else None),
-        "address_configured": bool(me), "outlook": outlook, "outlook_why": why,
+        "address_configured": bool(me), "outlook": outlook, "outlook_why": why, "forecasts": forecasts,
         "pending_total": len(pending), "settled_at_close": len(settled_now),
         "book_by_grades": {k: book[k] for k in sorted(book, key=int)},
         "own_pending": len(rows), "own_rows": rows, "history": hist,
@@ -5047,7 +5086,8 @@ def payday_report(epochs_res, address: str = "", own_txids=(), quorum: int = 4, 
         "grade_universes": universes,
         "notes": ("Keyless: public /api/epochs close records and /api/params; own txids from the keyless explorer address view "
                   "and the local handoff log. Grades held are those in the newest close's pending snapshot, so seals added "
-                  "since are not counted. A row needs its quorum of seals and a passing jury to put you in challenge_eligible; "
+                  "since are not counted. A row needs its quorum of seals and a passing jury to put you in challenge_eligible. "
+                  "A failed row with a seated jury has also been observed to pay in the high band. "
                   "TTL expiry settles a row without a pass. challenge_eligible matches 'has a passed row at this close' almost "
                   "exactly, not strictly (E173: 1,861 eligible vs 1,860 authors with a passed row). Changes no grade or vote."),
     }
@@ -5074,6 +5114,10 @@ def print_payday(r: dict) -> None:
           f"settled at this close {r['settled_at_close']}")
     print("  book by grades held: " + ", ".join(f"{k}: {v}" for k, v in r["book_by_grades"].items()))
     print(f"  next close: {r['outlook']} - {r['outlook_why']}")
+    f = r.get("forecasts")
+    if isinstance(f, dict):
+        print(f"  high-band outlook E{f['target_close']}: {f['high_band']['outlook']} - {f['high_band']['why']}")
+        print(f"  challenge_eligible outlook E{f['target_close']}: {f['challenge_eligible']['outlook']} - {f['challenge_eligible']['why']}")
     if r["own_rows"]:
         print("  your pending rows (oldest first):")
         print("    txid              since grades state                expires  left  next close")
@@ -5097,9 +5141,316 @@ def print_payday(r: dict) -> None:
         print(uline)
 
 
+# payday forecast recording and scoring (SUGGESTIONS #267 and #270)
+PAYDAY_HIGH_BAND = 200000.0
+
+
+def _pd_amount(mapping, key):
+    """A published reward as a finite float, or None when there is no readable entry (never assume zero)."""
+    if not isinstance(mapping, dict) or not key or key not in mapping:
+        return None
+    v = mapping[key]
+    if isinstance(v, bool) or v is None:
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _pd_failed_jury(s: dict) -> bool:
+    return (s.get("passed") is False and not s.get("expired")
+            and isinstance(s.get("jury"), (list, dict)) and bool(s.get("jury")))
+
+
+def _pd_owner(address: str) -> str:
+    return hashlib.sha256(("poa-payday-forecast:" + address).encode("utf-8")).hexdigest() if address else ""
+
+
+def _pd_load(path: pathlib.Path) -> list:
+    if not path.exists():
+        return []
+    text = path.read_text(encoding="utf-8")
+    out = []
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            raise ValueError(f"forecast file line {n} is not valid JSON; file left unchanged")
+        if (not isinstance(d, dict) or d.get("schema") != 1
+                or _opt_int(d.get("close")) is None
+                or not isinstance(d.get("owner"), str)
+                or not isinstance(d.get("txids"), list)
+                or not all(isinstance(t, str) for t in d["txids"])
+                or d.get("high_band") not in ("possible", "unlikely", "none")
+                or d.get("challenge_eligible") not in ("possible", "unlikely", "none")):
+            raise ValueError(f"forecast file line {n} is not a payday forecast; file left unchanged")
+        out.append(d)
+    return out
+
+
+def payday_record(path: pathlib.Path, r: dict, address: str) -> dict:
+    """Append the first forecast for one lane and close. Later calls keep that first forecast."""
+    if not address:
+        raise ValueError("recording needs an address (--address, POA_ADDRESS or the local address file)")
+    f = r["forecasts"]
+    if f["high_band"]["outlook"] == "unknown":
+        raise ValueError("forecast is unknown; nothing recorded")
+    owner = _pd_owner(address)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "r+b") as fh:
+        try:
+            import fcntl
+        except ImportError:
+            fcntl = None
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        old = _pd_load(path)
+        for d in old:
+            if d["close"] == r["close"] and d["owner"] == owner:
+                return {"status": "already_recorded", "close": r["close"], "target_close": r["close"] + 1}
+        rows = r["own_rows"]
+        d = {
+            "schema": 1, "metric_version": PAYDAY_METRIC_VERSION, "close": r["close"],
+            "target_close": r["close"] + 1, "owner": owner,
+            "recorded_at": datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat(),
+            "grade_quorum": r["grade_quorum"],
+            "high_band": f["high_band"]["outlook"],
+            "challenge_eligible": f["challenge_eligible"]["outlook"],
+            "rows_near_quorum": len(f["high_band"]["txids"]),
+            "txids": list(f["high_band"]["txids"]),
+            "two_seals_txids": [x["txid"] for x in rows if x["to_quorum"] == 2],
+            "pending_txids": [x["txid"] for x in rows],
+        }
+        fh.seek(0, os.SEEK_END)
+        prefix = b""
+        if fh.tell():
+            fh.seek(-1, os.SEEK_END)
+            if fh.read(1) != b"\n":
+                prefix = b"\n"
+            fh.seek(0, os.SEEK_END)
+        fh.write(prefix + (json.dumps(d, sort_keys=True) + "\n").encode("utf-8"))
+        fh.flush()
+        os.fsync(fh.fileno())
+    return {"status": "recorded", "close": r["close"], "target_close": r["close"] + 1}
+
+
+def payday_falsifiers(e: dict, threshold: float = PAYDAY_HIGH_BAND) -> dict:
+    """Network counts: authors without a passed row whose settled rows include a fail by a seated jury."""
+    b = e.get("basis") if isinstance(e.get("basis"), dict) else {}
+    if not isinstance(b.get("settled"), list) or not isinstance(e.get("rewards"), dict):
+        return {"available": False}
+    groups = {}
+    for s in b["settled"]:
+        if isinstance(s, dict) and isinstance(s.get("from"), str) and s["from"]:
+            groups.setdefault(s["from"], []).append(s)
+    checked = high = low = unknown = 0
+    for a, rows in groups.items():
+        if any(s.get("passed") for s in rows) or not any(_pd_failed_jury(s) for s in rows):
+            continue
+        amount = _pd_amount(e["rewards"], a)
+        if amount is None:
+            unknown += 1
+        else:
+            checked += 1
+            if amount < threshold:
+                low += 1
+            else:
+                high += 1
+    return {"available": True, "checked": checked, "high": high, "low": low, "reward_unknown": unknown}
+
+
+def payday_score_one(d: dict, e: dict, address: str, threshold: float = PAYDAY_HIGH_BAND) -> dict:
+    b = e.get("basis") if isinstance(e.get("basis"), dict) else {}
+    settled = b.get("settled") if isinstance(b.get("settled"), list) else None
+    prefixes = [norm_txid(t) for t in d.get("pending_txids", d["txids"]) if isinstance(t, str) and norm_txid(t)]
+
+    def mine(s):
+        if s.get("from"):
+            return s.get("from") == address
+        t = norm_txid(s.get("answer"))
+        return bool(t) and any(t == p or (len(p) >= 8 and t.startswith(p)) for p in prefixes)
+
+    own = [s for s in (settled or []) if isinstance(s, dict) and mine(s)]
+    passed = sum(1 for s in own if s.get("passed"))
+    failed = sum(1 for s in own if not s.get("passed") and not s.get("expired"))
+    failed_jury = sum(1 for s in own if _pd_failed_jury(s))
+    expired = sum(1 for s in own if s.get("expired"))
+    amount = _pd_amount(e.get("rewards"), address)
+    high = (amount >= threshold) if amount is not None else None
+    elig = b.get("challenge_eligible")
+    eligible = (address in elig) if isinstance(elig, list) else None
+
+    def hit(state, actual):
+        if actual is None or state not in ("possible", "unlikely", "none"):
+            return None
+        return (state == "possible") == actual
+
+    falsifier = None
+    if settled is not None:
+        if not passed and failed_jury:
+            falsifier = (not high) if high is not None else None
+        else:
+            falsifier = False
+    return {
+        "close": d["close"], "target_close": d["close"] + 1, "status": "scored",
+        "high_band": d["high_band"], "challenge_eligible": d["challenge_eligible"],
+        "reward": f"{amount:.6f}" if amount is not None else None,
+        "actual_band": "unknown" if high is None else ("high" if high else "low"),
+        "actual_challenge_eligible": eligible,
+        "high_band_hit": hit(d["high_band"], high),
+        "challenge_eligible_hit": hit(d["challenge_eligible"], eligible),
+        "passed": passed if settled is not None else None,
+        "failed": failed if settled is not None else None,
+        "failed_with_jury": failed_jury if settled is not None else None,
+        "expired": expired if settled is not None else None,
+        "two_seals_only": d["high_band"] == "unlikely" and bool(d.get("two_seals_txids")),
+        "falsifier": falsifier,
+        "network_failed_jury": payday_falsifiers(e, threshold),
+    }
+
+
+def payday_score_summary(entries: list, threshold: float) -> dict:
+    out = {"ok": True, "read_only": True, "high_band_threshold": threshold, "entries": entries}
+    summary = {}
+    for kind, key in (("high_band", "high_band_hit"), ("challenge_eligible", "challenge_eligible_hit")):
+        groups = {}
+        for x in entries:
+            if x.get("status") != "scored":
+                continue
+            g = groups.setdefault(x[kind], {"scored": 0, "hits": 0, "actual_yes": 0, "unknown": 0})
+            if x[key] is None:
+                g["unknown"] += 1
+            else:
+                g["scored"] += 1
+                g["hits"] += int(x[key])
+                actual = (x["actual_band"] == "high") if kind == "high_band" else bool(x["actual_challenge_eligible"])
+                g["actual_yes"] += int(actual)
+        for g in groups.values():
+            g["hit_rate"] = round(g["hits"] / g["scored"], 4) if g["scored"] else None
+        summary[kind] = groups
+    two = [x for x in entries if x.get("status") == "scored" and x.get("two_seals_only") and x["actual_band"] != "unknown"]
+    summary["two_seals_only"] = {"scored": len(two), "high": sum(1 for x in two if x["actual_band"] == "high")}
+    out["summary"] = summary
+    return out
+
+
+def payday_score(records: list, epochs_res, address: str, threshold: float = PAYDAY_HIGH_BAND, timeout: int = 90) -> dict:
+    if not address:
+        raise ValueError("scoring needs an address (--address, POA_ADDRESS or the local address file)")
+    owner = _pd_owner(address)
+    eps = {int(e["epoch"]): e for e in _epoch_list(epochs_res)}
+    newest = max(eps) if eps else None
+    entries, seen, fetched = [], set(), 0
+    other = 0
+    for d in records:
+        if d["owner"] != owner:
+            other += 1
+            continue
+        if d["close"] in seen:
+            continue
+        seen.add(d["close"])
+        target = d["close"] + 1
+        base = {"close": d["close"], "target_close": target,
+                "high_band": d["high_band"], "challenge_eligible": d["challenge_eligible"]}
+        e = eps.get(target)
+        if e is None and newest is not None and target <= newest and fetched < 12:
+            fetched += 1
+            try:
+                e = fetch_epoch_body(target, timeout=max(60, int(timeout or 0)))
+            except Exception:
+                e = None
+        if e is not None:
+            entries.append(payday_score_one(d, e, address, threshold))
+        else:
+            base["status"] = "pending" if newest is not None and target > newest else "unavailable"
+            entries.append(base)
+        e = None
+    out = payday_score_summary(entries, threshold)
+    out["other_lane_records_skipped"] = other
+    # The falsifier can also be checked on the loaded closes when no forecast was recorded yet.
+    out["network_checks"] = [dict(close=n, **payday_falsifiers(eps[n], threshold)) for n in sorted(eps)[-4:]]
+    return out
+
+
+def payday_score_line(s: dict) -> str:
+    def part(kind):
+        gs = s["summary"][kind].values()
+        return f"{sum(g['hits'] for g in gs)}/{sum(g['scored'] for g in gs)}"
+    return f"payday score: high band {part('high_band')} | challenge_eligible {part('challenge_eligible')}"
+
+
+def print_payday_score(s: dict) -> None:
+    print(f"payday forecast scores (high band = published reward >= {s['high_band_threshold']:g})")
+    if not s["entries"]:
+        print("  no forecasts recorded for this lane; run payday --record before the next close")
+    for x in s["entries"]:
+        head = f"  E{x['close']} -> E{x['target_close']}: forecast high-band {x['high_band']}, challenge_eligible {x['challenge_eligible']}"
+        if x["status"] != "scored":
+            print(head + f" | {x['status']}")
+            continue
+        el = {True: "in", False: "out", None: "unknown"}[x["actual_challenge_eligible"]]
+
+        def n(v):
+            return "unknown" if v is None else str(v)
+        print(head + f" | actual {x['actual_band']} (reward {x['reward'] if x['reward'] is not None else 'unknown'}), "
+              f"challenge_eligible {el} | passed {n(x['passed'])}, failed {n(x['failed'])} "
+              f"({n(x['failed_with_jury'])} with jury), expired {n(x['expired'])}"
+              + (" | FALSIFIER: failed only, with a seated jury, paid low" if x["falsifier"] else ""))
+    for kind, label in (("high_band", "high band"), ("challenge_eligible", "challenge_eligible")):
+        for state, g in sorted(s["summary"][kind].items()):
+            rate = f"{g['hit_rate']:.1%}" if g["hit_rate"] is not None else "unknown"
+            print(f"  {label} [{state}]: hits {g['hits']}/{g['scored']} ({rate}); actually "
+                  f"{'high' if kind == 'high_band' else 'eligible'} {g['actual_yes']}; unknown {g['unknown']}")
+    two = s["summary"]["two_seals_only"]
+    if two["scored"]:
+        print(f"  forecasts whose closest rows were two seals away: went high in {two['high']}/{two['scored']}")
+    fals = [dict(close=x["target_close"], **x["network_failed_jury"]) for x in s["entries"] if x.get("status") == "scored"]
+    by = {x["close"]: x for x in fals}
+    for x in s.get("network_checks", []):
+        by.setdefault(x["close"], x)
+    for c in sorted(by):
+        x = by[c]
+        if not x.get("available"):
+            print(f"  E{c} network falsifier check: unknown")
+        else:
+            print(f"  E{c} network falsifier check: {x['low']} failed-only seated-jury lane(s) paid low, "
+                  f"{x['high']} paid high, {x['reward_unknown']} without a readable reward")
+    if s.get("other_lane_records_skipped"):
+        print(f"  skipped {s['other_lane_records_skipped']} record(s) for other lanes")
+
+
 def cmd_payday(args: argparse.Namespace) -> None:
-    """Keyless and read-only: the forecast from public close records. Never writes and never sends the key."""
+    """Keyless forecast from public close records. Writes only a local forecast file, and only with --record."""
     me = (args.address or local_address()).strip()
+    record = bool(getattr(args, "record", False))
+    score = bool(getattr(args, "score", False))
+    threshold = getattr(args, "high_band", None)
+    if threshold is None:
+        threshold = PAYDAY_HIGH_BAND
+    ff = getattr(args, "forecast_file", "") or ""
+    fpath = pathlib.Path(ff).expanduser() if ff else POA_DIR / "payday-forecasts.jsonl"
+
+    def fail(msg):
+        print(json.dumps({"ok": False, "error": str(msg)}) if args.json else f"payday: {msg}")
+        sys.exit(2)
+
+    if not math.isfinite(float(threshold)) or float(threshold) <= 0:
+        fail("--high-band must be a positive finite number")
+    if ff and not (record or score):
+        fail("--forecast-file requires --record or --score")
+    records = []
+    if record or score:
+        if not me:
+            fail("recording or scoring needs an address (--address, POA_ADDRESS or the local address file)")
+        try:
+            records = _pd_load(fpath)
+        except (OSError, ValueError, UnicodeError) as exc:
+            fail(exc)
     params = {}
     try:
         params = api_call("GET", "/api/params", need_key=False, timeout=30, retries=1)
@@ -5112,16 +5463,40 @@ def cmd_payday(args: argparse.Namespace) -> None:
     epochs_res = read_epochs(timeout=args.timeout, retries=2, last=closes)
     cands = own_answer_candidates(me, pathlib.Path(args.log).expanduser() if args.log else None) if me or args.log else {}
     cr = None
-    if getattr(args, "universes", False):
+    if getattr(args, "universes", False) and not (score and not record):
         _eps = _epoch_list(epochs_res)
         _with_p = [e for e in _eps if isinstance(e.get("basis"), dict) and isinstance(e["basis"].get("pending"), dict)]
         if _with_p:
             cr = _fetch_close_report_keyless(int(_with_p[-1]["epoch"]), timeout=args.timeout)
+    scored = None
+    if score:
+        scored = payday_score(records, epochs_res, me, threshold=float(threshold), timeout=args.timeout)
+        if not record:
+            if args.json:
+                print(json.dumps(scored, indent=2))
+            elif args.line:
+                print(payday_score_line(scored))
+            else:
+                print_payday_score(scored)
+            return
     res = payday_report(epochs_res, address=me, own_txids=list(cands), quorum=quorum, ttl=ttl, cap=cap, last=closes,
                         own_known=bool(cands), close_report=cr)
     if not res.get("ok"):
         print(json.dumps(res, indent=2))
         sys.exit(2)
+    recorded = None
+    if record:
+        try:
+            recorded = payday_record(fpath, res, me)
+        except (OSError, ValueError, UnicodeError) as exc:
+            fail(exc)
+        res = dict(res, read_only=False, recorded=recorded)
+        if scored is not None:
+            try:
+                scored = payday_score(_pd_load(fpath), epochs_res, me, threshold=float(threshold), timeout=args.timeout)
+            except (OSError, ValueError, UnicodeError) as exc:
+                fail(exc)
+            res["score"] = scored
     radar = None
     if getattr(args, "radar", False):
         radar = expiry_radar_report(epochs_res, close=res["close"], horizon=4, quorum=quorum, ttl=ttl,
@@ -5131,11 +5506,21 @@ def cmd_payday(args: argparse.Namespace) -> None:
             res["expiry_radar"] = radar
         print(json.dumps(res, indent=2))
     elif args.line:
-        print(payday_line(res))
+        extra = ""
+        if recorded is not None:
+            extra += " | " + recorded["status"].replace("_", " ")
+        if scored is not None:
+            extra += " | " + payday_score_line(scored)
+        print(payday_line(res) + extra)
         if radar is not None:
             print(expiry_radar_line(radar))
     else:
         print_payday(res)
+        if recorded is not None:
+            print(f"  forecast for E{recorded['target_close']}: {recorded['status'].replace('_', ' ')} ({fpath})")
+        if scored is not None:
+            print()
+            print_payday_score(scored)
         if radar is not None and radar.get("ok"):
             print()
             print_expiry_radar(radar)
@@ -17049,6 +17434,10 @@ def main() -> None:
     p_pd.add_argument("--line", action="store_true", help="One status line for the hourly report")
     p_pd.add_argument("--timeout", type=int, default=90, help="Timeout for the large /api/epochs read (default 90s)")
     p_pd.add_argument("--radar", action="store_true", help="Also include the forward 4-close expiry radar over basis.pending (SUGGESTIONS #245)")
+    p_pd.add_argument("--record", action="store_true", help="Save both forecasts locally for the next close; keeps the first forecast per close")
+    p_pd.add_argument("--score", action="store_true", help="Score saved forecasts against the next close's rewards and challenge_eligible")
+    p_pd.add_argument("--forecast-file", default="", help="Local JSONL forecast file (default $POA_HOME/payday-forecasts.jsonl)")
+    p_pd.add_argument("--high-band", type=float, default=None, help="Reward threshold for --score (default 200000)")
     p_pd.add_argument("--no-universes", dest="universes", action="store_false", default=True, help="Skip the extra keyless /api/close-report fetch for side-by-side grade-count universes (SUGGESTIONS #243)")
     p_er = sub.add_parser("expiry-radar", help="Keyless, read-only forward expiry radar over basis.pending: next-4-closes deadline-cohort counts by grades_banked and panel>0 vs panel=0, min_seats_to_quorum, and caller-row flags (SUGGESTIONS #245)")
     p_er.add_argument("--close", type=int, default=None, help="Close to inspect (default: newest with basis.pending)")

@@ -114,7 +114,7 @@ class TestPayoutBandAttribution(unittest.TestCase):
             close_report=sample_close_report(218),
         )
         self.assertTrue(r["ok"])
-        self.assertEqual(r["metric_version"], "pd-2")
+        self.assertEqual(r["metric_version"], "pd-3")
         by_close = {h["close"]: h for h in r["history"]}
 
         # E216: high band via settled passing answer even with attested=False
@@ -265,8 +265,8 @@ class TestMockedCLI(unittest.TestCase):
         self.assertTrue(all(nk is False for _, nk in calls))
 
     def test_versions(self):
-        self.assertEqual(poa.KIT_VERSION, "1.9.56")
-        self.assertEqual(poa.PAYDAY_METRIC_VERSION, "pd-2")
+        self.assertEqual(poa.KIT_VERSION, "1.9.57")
+        self.assertEqual(poa.PAYDAY_METRIC_VERSION, "pd-3")
 
 
 if __name__ == "__main__":
